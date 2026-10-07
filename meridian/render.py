@@ -411,8 +411,9 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
         raise ValueError("활성화된 이미지가 없습니다")
 
     interp = INTERP.get(s.interpolation, cv2.INTER_CUBIC)
-    # 워커마다 원본 몇 장과 타일 작업 공간을 쥔다. 남은 메모리 안에 드는 만큼만 띄운다.
-    workers = min(_worker_count(), sysmem.workers(_mb_per_image(project) * 2 + 200))
+    # 워커당 독점 메모리는 타일 크기(1500x1500)에 비례해 작지만, 워커 수가 늘면 캐시에 유지해야 할
+    # 원본 이미지도 늘어난다. 메모리 제한으로 인해 너무 적은 워커가 뜨지 않게 공식을 현실화한다.
+    workers = min(_worker_count(), sysmem.workers(_mb_per_image(project) * 0.5 + 150))
 
     # 원본을 얼마나 미리 줄일지는 사진마다 따로 정한다 (아래 _source_scale).
     src_scales: dict[int, float] = {}
