@@ -340,19 +340,20 @@ def extend_uncovered(canvas, covered, feather: float = 1.5) -> None:
     band = max(1, 4_000_000 // max(1, w))       # 한 번에 다룰 줄 수
     for y0 in range(0, h, band):
         y1 = min(h, y0 + band)
-        sy0, sy1 = y0 // step, min(small_cov.shape[0], -(-y1 // step) + 1)
-        if sy1 <= sy0:
-            continue
-        up = cv2.resize(filled[sy0:sy1], (w, (sy1 - sy0) * step),
-                        interpolation=cv2.INTER_LINEAR)
-        up = up[y0 - sy0 * step:y0 - sy0 * step + (y1 - y0)]
-        if up.shape[0] != y1 - y0:
-            continue
         gap = np.asarray(covered[y0:y1]) == 0
-        if gap.any():
-            block = np.asarray(canvas[y0:y1])
-            block[gap] = up[gap]
-            canvas[y0:y1] = block
+        if not gap.any():
+            continue
+        
+        # 확대 시 줄마다 끊어 크기를 키우면 이음매가 생긴다. cv2.remap 으로 
+        # 전체 축소판(filled) 위에서의 float 좌표를 직접 구해 화소를 가져온다.
+        map_x = np.arange(w, dtype=np.float32) / step
+        map_y = np.arange(y0, y1, dtype=np.float32) / step
+        mx, my = np.meshgrid(map_x, map_y)
+        up = cv2.remap(filled, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        
+        block = np.asarray(canvas[y0:y1])
+        block[gap] = up[gap]
+        canvas[y0:y1] = block
 
 
 # ---------------------------------------------------------------- 최종 출력

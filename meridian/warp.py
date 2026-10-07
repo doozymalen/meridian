@@ -461,7 +461,15 @@ def warp_image(img: np.ndarray, params: ImageParams, lens: Lens,
     mx_c[mask == 0] = -1
     my_c[mask == 0] = -1
 
-    out = cv2.remap(img, mx_c, my_c, interp, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    if cv2.ocl.useOpenCL():
+        img_u = cv2.UMat(img)
+        mx_u = cv2.UMat(mx_c)
+        my_u = cv2.UMat(my_c)
+        out_u = cv2.remap(img_u, mx_u, my_u, interp, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        out = out_u.get()
+    else:
+        out = cv2.remap(img, mx_c, my_c, interp, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+
     out[mask == 0] = 0
     return out, mask, (rx0 + tx0, ry0 + ty0)
 
