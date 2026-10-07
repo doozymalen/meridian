@@ -501,12 +501,14 @@ public sealed partial class MainWindow : Window
         try
         {
             await RunJobAsync("자동 정렬", "/api/align",
-                              new { detect = true, mode = "full", straighten = true });
+                              new { detect = true, mode = "full", straighten = true },
+                              cancellable: true);
             _intended = null;
             _orientGen++;
             await RefreshAsync();
             await RenderPreviewAsync();
         }
+        catch (Engine.JobCancelledException) { await RefreshAsync(); }
         catch (Exception ex) { await ReportAsync(ex.Message); }
     }
 

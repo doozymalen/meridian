@@ -164,15 +164,30 @@ def _sample(img: np.ndarray, pts: np.ndarray, src_size: tuple[int, int]) -> np.n
 
 # ---------------------------------------------------------------- 최소자승
 
+MAX_SAMPLES = 60000      # 이보다 많으면 고르게 솎아 낸다. 저주파 곡선 3개 계수엔 차고 넘친다
+MAX_ITERATIONS = 200     # 반복 상한. 보통 수십 번 안에 수렴한다
+
+
 def solve(samples: dict, image_ids: list[int], lens_of: dict[int, int],
+          progress=None,
           ) -> tuple[dict[int, Vignetting], dict[int, float], dict[int, float], float]:
     """비네팅(렌즈별), 노출과 미광(이미지별)을 함께 푼다.
 
     돌려주는 값은 (렌즈별 Vignetting, 이미지별 노출 배율, 이미지별 미광, RMS).
     미광은 선형 광량 단위이고 0 이상이다.
+
+    야코비안은 해석적으로, 희소 행렬로 만든다. 예전처럼 수치 미분에 맡기면 반복마다
+    잔차를 '파라미터 수' 만큼 다시 계산하고 (표본 수 × 파라미터 수) 밀집 행렬을
+    SVD 로 푼다. 사진이 많으면 파라미터가 수백 개라, OpenBLAS 를 한 갈래로 묶은
+    윈도우 엔진에서는 이 단계가 사실상 끝나지 않았다 ('비네팅 재는 중' 에서 멈춤).
+    한 표본은 렌즈 계수 3개와 두 사진의 노출·미광 4개에만 걸리므로 희소하다.
+
+    progress(frac) 가 있으면 반복마다 부른다. 거기서 예외를 던지면 중단된다.
     """
     if not samples:
         return {}, {i: 1.0 for i in image_ids}, {i: 0.0 for i in image_ids}, 0.0
+
+    from scipy.sparse import coo_matrix
 
     lens_ids = sorted(set(lens_of.values()))
     lmap = {l: k for k, l in enumerate(lens_ids)}
@@ -180,21 +195,34 @@ def solve(samples: dict, image_ids: list[int], lens_of: dict[int, int],
 
     Ii, Ij = samples["Ii"], samples["Ij"]
     r2i, r2j = samples["r2i"], samples["r2j"]
-    li = np.array([lmap[lens_of[i]] for i in samples["ai"]])
-    lj = np.array([lmap[lens_of[i]] for i in samples["bj"]])
-    ei = np.array([imap[i] for i in samples["ai"]])
-    ej = np.array([imap[i] for i in samples["bj"]])
+    ai, bj = samples["ai"], samples["bj"]
+    if len(Ii) > MAX_SAMPLES:
+        keep = np.linspace(0, len(Ii) - 1, MAX_SAMPLES).astype(np.int64)
+        Ii, Ij, r2i, r2j, ai, bj = Ii[keep], Ij[keep], r2i[keep], r2j[keep], ai[keep], bj[keep]
+    li = np.array([lmap[lens_of[i]] for i in ai], dtype=np.int64)
+    lj = np.array([lmap[lens_of[i]] for i in bj], dtype=np.int64)
+    ei = np.array([imap[i] for i in ai], dtype=np.int64)
+    ej = np.array([imap[i] for i in bj], dtype=np.int64)
+    m = len(Ii)
 
     n_lens, n_img = len(lens_ids), len(image_ids)
     n_exp = max(0, n_img - 1)
+    o_exp = n_lens * 3                 # 노출 파라미터 시작 위치 (첫 장은 0 으로 고정)
+    o_fl = o_exp + n_exp               # 미광 파라미터 시작 위치
+    n_par = o_fl + n_img
     # 곡선 제약을 검사할 반경 격자 (0 ~ 1.4 정규화 반경)
     r_grid2 = np.linspace(0.0, 1.4, 24) ** 2
+    G = np.stack([r_grid2, r_grid2 ** 2, r_grid2 ** 3], 1)     # v = 1 + G @ (a, b, c)
+    G_d1 = np.diff(G, axis=0)                                   # diff(v) 의 계수
+    G_d2 = np.diff(G, n=2, axis=0)                              # diff(v, 2) 의 계수
+    n_d1, n_d2 = len(G_d1), len(G_d2)
+    n_pen_lens = n_d1 + 1 + n_d2
 
     def unpack(x):
         vig = x[:n_lens * 3].reshape(n_lens, 3)
-        expo = np.concatenate([[0.0], x[n_lens * 3:n_lens * 3 + n_exp]])
+        expo = np.concatenate([[0.0], x[o_exp:o_fl]])
         # 미광은 softplus 로 받아 항상 0 이상이 되게 한다
-        raw = x[n_lens * 3 + n_exp:]
+        raw = x[o_fl:]
         flare = np.log1p(np.exp(np.clip(raw, -30, 30))) * 0.02
         return vig, expo, flare
 
@@ -228,9 +256,73 @@ def solve(samples: dict, image_ids: list[int], lens_of: dict[int, int],
         reg.append(flare * 2.0)          # 설명이 되는 만큼만 미광을 쓰도록
         return np.concatenate([res] + reg)
 
+    rows_s = np.arange(m)
+    calls = [0]
+
+    def jacobian(x):
+        """residual 의 해석적 야코비안 (희소). 반복마다 한 번 불린다."""
+        calls[0] += 1
+        if progress is not None:
+            progress(min(1.0, calls[0] / 40.0))
+        vig, expo, flare = unpack(x)
+        raw = x[o_fl:]
+        dflare = np.where(np.abs(raw) <= 30, 0.02 / (1.0 + np.exp(-np.clip(raw, -30, 30))), 0.0)
+
+        vi = falloff(vig, li, r2i)
+        vj = falloff(vig, lj, r2j)
+        ni = Ii - flare[ei]
+        nj = Ij - flare[ej]
+        si = ni / np.maximum(vi, 0.05) / np.exp(expo[ei])
+        sj = nj / np.maximum(vj, 0.05) / np.exp(expo[ej])
+        live_i = (si > 1e-5).astype(np.float64)        # log(max(s, 1e-5)) 가 평평한 곳은 0
+        live_j = (sj > 1e-5).astype(np.float64)
+        gvi = live_i * (vi > 0.05) / np.maximum(vi, 0.05)
+        gvj = live_j * (vj > 0.05) / np.maximum(vj, 0.05)
+
+        R, C, V = [], [], []
+        # 렌즈 계수: d log si / d θ_k = -(1/vi) · r2i^(k+1)
+        for k in range(3):
+            R += [rows_s, rows_s]
+            C += [li * 3 + k, lj * 3 + k]
+            V += [-gvi * r2i ** (k + 1), gvj * r2j ** (k + 1)]
+        # 노출: d log si / d e_i = -1 (첫 장은 고정이라 열이 없다)
+        mi, mj = ei > 0, ej > 0
+        R += [rows_s[mi], rows_s[mj]]
+        C += [o_exp + ei[mi] - 1, o_exp + ej[mj] - 1]
+        V += [-live_i[mi], live_j[mj]]
+        # 미광: d log si / d raw_i = -1 / (Ii - f_i) · df/draw
+        safe_i = np.where(np.abs(ni) > 1e-12, ni, 1e-12)
+        safe_j = np.where(np.abs(nj) > 1e-12, nj, 1e-12)
+        R += [rows_s, rows_s]
+        C += [o_fl + ei, o_fl + ej]
+        V += [-live_i / safe_i * dflare[ei], live_j / safe_j * dflare[ej]]
+
+        # 곡선 벌점 (residual 과 같은 순서: 1차 차분, 가장자리, 2차 차분)
+        row = m
+        for k in range(n_lens):
+            v = 1.0 + G @ vig[k]
+            act1 = (np.diff(v) > 0).astype(np.float64)
+            act2 = float(0.35 - v[-1] > 0)
+            for c in range(3):
+                R += [row + np.arange(n_d1), np.array([row + n_d1]),
+                      row + n_d1 + 1 + np.arange(n_d2)]
+                C += [np.full(n_d1, k * 3 + c), np.array([k * 3 + c]),
+                      np.full(n_d2, k * 3 + c)]
+                V += [40.0 * act1 * G_d1[:, c], np.array([-20.0 * act2 * G[-1, c]]),
+                      6.0 * G_d2[:, c]]
+            row += n_pen_lens
+        # 노출·미광 정칙화
+        R += [row + np.arange(n_exp), row + n_exp + np.arange(n_img)]
+        C += [o_exp + np.arange(n_exp), o_fl + np.arange(n_img)]
+        V += [np.full(n_exp, 0.05), 2.0 * dflare]
+        n_rows = row + n_exp + n_img
+
+        return coo_matrix((np.concatenate(V), (np.concatenate(R), np.concatenate(C))),
+                          shape=(n_rows, n_par)).tocsr()
+
     x0 = np.concatenate([np.zeros(n_lens * 3), np.zeros(n_exp), np.full(n_img, -4.0)])
-    out = least_squares(residual, x0, loss="soft_l1", f_scale=0.10,
-                        max_nfev=120 * (len(x0) + 1), ftol=1e-10, xtol=1e-10)
+    out = least_squares(residual, x0, jac=jacobian, loss="soft_l1", f_scale=0.10,
+                        tr_solver="lsmr", max_nfev=MAX_ITERATIONS, ftol=1e-10, xtol=1e-10)
     vig, expo, flare = unpack(out.x)
 
     r = residual(out.x)[:len(Ii)]

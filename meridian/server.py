@@ -454,6 +454,8 @@ def align(req: AlignReq):
         progress("photo", 0.97, "렌즈 비네팅 재는 중…")
         try:
             _estimate_photometric(p, progress)
+        except Cancelled:
+            raise
         except Exception as e:
             progress("photo", 0.99, f"비네팅 추정 건너뜀 ({e})")
         return {"rms": r.rms, "max_error": r.max_error, "control_points": len(cps),
@@ -475,8 +477,14 @@ def _estimate_photometric(p: Project, progress=None) -> dict:
                     if c.enabled and c.img_a != c.img_b
                     and c.img_a in proxies and c.img_b in proxies})
     samples = photometric.collect_samples(proxies, p.params, p.lenses, p.sizes(), pairs)
+    n_samples = int(len(samples.get("Ii", [])))
+
+    def solve_progress(frac):
+        if progress:
+            progress("photo", 0.97 + 0.02 * frac, f"렌즈 비네팅 재는 중… (표본 {n_samples:,}개)")
+
     vig, expo, flare, rms = photometric.solve(
-        samples, ids, {i: p.params[i].lens_id for i in ids})
+        samples, ids, {i: p.params[i].lens_id for i in ids}, progress=solve_progress)
     with LOCK:
         p.vignetting = vig
         p.photo_exposure = expo
