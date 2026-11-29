@@ -44,7 +44,8 @@ def _data_root() -> Path:
     """캐시와 프로젝트를 둘 곳.
 
     윈도우에서는 프로그램 폴더가 Program Files 일 수 있어 쓰기가 막힌다.
-    사용자별 %LOCALAPPDATA%\\Meridian 에 둔다. 맥은 앱 번들 안에 두던 그대로다.
+    사용자별 %LOCALAPPDATA%\\Meridian 에 둔다. 맥 앱은 ~/Library/Application Support/Meridian,
+    소스에서 바로 돌릴 때는 저장소 폴더 그대로다.
     MERIDIAN_DATA 로 어디든 바꿀 수 있다.
     """
     env = os.environ.get("MERIDIAN_DATA")
@@ -53,6 +54,10 @@ def _data_root() -> Path:
     if IS_WIN:
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         return Path(base) / "Meridian"
+    if ".app/Contents/" in str(ROOT):
+        # 맥 앱 번들 안에는 쓰지 않는다. dmg 에서 바로 열면 읽기 전용이라 캐시를
+        # 못 만들어 엔진이 죽고, /Applications 에 둬도 번들을 고치면 서명이 깨진다.
+        return Path.home() / "Library" / "Application Support" / "Meridian"
     return ROOT
 
 

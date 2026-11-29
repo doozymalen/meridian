@@ -47,29 +47,46 @@ echo "1/6  기존 번들 정리"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$RES"
 
-echo "2/6  파이썬 런타임과 의존성 설치 (몇 분 걸립니다)"
-"$UV" venv --relocatable --python 3.11 "$RES/venv" >/dev/null
-VIRTUAL_ENV="$RES/venv" "$UV" pip install --python "$RES/venv/bin/python" -q \
+echo "2/6  파이썬 런타임 (이식형) 준비"
+# 반드시 uv 가 관리하는 '이식형' CPython 을 쓴다. 그냥 --python 3.11 이라고만 하면
+# uv 는 시스템에 이미 깔린 3.11 을 먼저 집는데, python.org 설치본이나 깃허브 맥
+# 러너의 파이썬은 '프레임워크' 빌드라 실행 파일이 /Library/Frameworks/Python.framework
+# 를 절대 경로로 물고 있다. 그걸 번들에 복사하면, 그 프레임워크가 없는 맥에서는
+# 엔진이 뜨자마자 죽는다 ("엔진이 시작하자마자 종료됐습니다"). 이식형 빌드는
+# 실행 파일 기준 상대 경로로만 라이브러리를 찾아서 어디로 옮겨도 돈다.
+"$UV" python install 3.11 >/dev/null
+PYBASE="$("$UV" python find --python-preference only-managed 3.11)"
+PYROOT="$(cd "$(dirname "$(readlink -f "$PYBASE")")/.." && pwd)"
+rsync -a --exclude '__pycache__' --exclude '*.pyc' "$PYROOT/" "$RES/python/"
+PY="$RES/python/bin/python3.11"
+
+echo "3/6  의존성 설치 (몇 분 걸립니다)"
+# 가상환경을 만들지 않고 번들 안 파이썬에 바로 깐다. 가상환경의 pyvenv.cfg 는
+# 기준 파이썬을 '빌드한 맥의 절대 경로' 로 적어 두므로, 옮기면 표준 라이브러리를
+# 못 찾는다. 바로 깔면 파이썬이 자기 위치에서 전부 찾는다.
+rm -f "$RES/python/lib/python3.11/EXTERNALLY-MANAGED"
+"$UV" pip install --python "$PY" --break-system-packages -q \
   numpy scipy "opencv-contrib-python-headless>=4.10" rawpy pillow \
   fastapi "uvicorn[standard]" python-multipart exifread
-
-# uv 가 만든 venv 의 python 은 심볼릭 링크라 다른 맥에서 깨진다.
-# 실제 바이너리와 표준 라이브러리를 번들 안으로 복사해 자립시킨다.
-echo "3/6  파이썬 런타임 자립화"
-PYREAL="$(readlink -f "$RES/venv/bin/python3.11")"
-PYROOT="$(cd "$(dirname "$PYREAL")/.." && pwd)"
-if [ ! -d "$RES/python" ]; then
-  rsync -a --exclude '__pycache__' --exclude '*.pyc' "$PYROOT/" "$RES/python/"
-fi
+# 화면(Engine.swift)은 venv/bin/python 을 띄운다. 그 자리를 번들 파이썬으로 잇는다.
+mkdir -p "$RES/venv/bin"
 for f in python python3 python3.11; do
-  rm -f "$RES/venv/bin/$f"
-  ln -s "../../python/bin/python3.11" "$RES/venv/bin/$f"
+  ln -sf "../../python/bin/python3.11" "$RES/venv/bin/$f"
 done
+
+# 번들 파이썬이 정말 혼자 서는지 확인한다. 바깥 경로를 하나라도 물고 있으면
+# 빌드한 맥에서는 멀쩡히 돌다가 다른 맥에서만 죽는다 — 그래서 여기서 막는다.
+if otool -L "$PY" | grep -qE "/Library/Frameworks/Python|/opt/homebrew|/usr/local|/Users/"; then
+  echo "번들 파이썬이 바깥 라이브러리를 물고 있습니다:"; otool -L "$PY"; exit 1
+fi
+if ! env -i HOME="$HOME" PATH=/usr/bin:/bin "$RES/venv/bin/python" -I -c \
+     "import numpy, scipy, cv2, rawpy, uvicorn, fastapi" ; then
+  echo "번들 파이썬만으로 라이브러리를 불러오지 못했습니다"; exit 1
+fi
 
 echo "4/6  앱 코드 복사"
 rsync -a --exclude '__pycache__' --exclude '*.pyc' meridian "$RES/"
 rsync -a web "$RES/"
-mkdir -p "$RES/cache" "$RES/projects"
 
 echo "5/6  네이티브 UI 빌드와 Info.plist"
 build_ui
