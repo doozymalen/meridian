@@ -109,7 +109,6 @@ struct Settings: Decodable {
     var outWidth: Int = 0
     var format: String = "jpg"
     var quality: Int = 94
-    var patchNadir: Bool = false
     var fillGaps: Bool = false
 
     enum CodingKeys: String, CodingKey {
@@ -118,7 +117,6 @@ struct Settings: Decodable {
         case lowFreq = "low_freq"
         case scalePercent = "scale_percent"
         case outWidth = "out_width"
-        case patchNadir = "patch_nadir"
         case fillGaps = "fill_gaps"
     }
 }

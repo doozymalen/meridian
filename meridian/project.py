@@ -39,7 +39,6 @@ class RenderSettings:
     scale_percent: float = 100.0
     out_width: int = 0                # 0 보다 크면 이 가로폭에 정확히 맞춘다
     gpano: bool = True                # 파노라마 뷰어용 GPano/XMP 태그를 심는다
-    patch_nadir: bool = False         # 천정/삼각대 자국 자동 복구
     # 사진이 없는 곳을 주변 색으로 메울지. 기본은 끔 — 안 찍힌 곳은 보이는 편이
     # 낫다. 실제로 찍힌 내용이 아니라 주변 색을 늘린 것이라, 켜면 어디를 못 찍었는지
     # 알 수 없게 된다. 켜든 끄든 미리보기와 내보내기는 똑같이 따른다.

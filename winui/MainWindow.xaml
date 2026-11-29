@@ -222,7 +222,6 @@
                     <ComboBox x:Name="ExposureCombo" Header="노출" HorizontalAlignment="Stretch" SelectionChanged="Exposure_Changed" />
                     <CheckBox x:Name="WbCheck" Content="화이트밸런스까지 맞추기" Click="Wb_Click" />
                     <CheckBox x:Name="VigCheck" Content="비네팅 보정" Click="Vig_Click" />
-                    <CheckBox x:Name="NadirCheck" Content="천정/삼각대 자국 자동 복구" Click="Nadir_Click" />
                     <CheckBox x:Name="FillGapsCheck" Content="빈 곳 채우기" Click="FillGaps_Click"
                               ToolTipService.ToolTip="사진이 없는 곳을 주변 색으로 메웁니다. 실제로 찍힌 내용이 아니므로, 어디를 못 찍었는지 보려면 끄세요." />
 

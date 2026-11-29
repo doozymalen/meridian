@@ -227,9 +227,7 @@ def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
         # 가장자리 너머로 색을 번지게 하는데, 최종 출력은 덮인 곳만 옮겨 적으므로
         # 그 번짐을 그냥 두면 미리보기에만 빈 곳이 메워져 보인다.
         out[out_mask == 0] = 0
-        
-    if project.settings.patch_nadir:
-        fill_holes(out, lay, is_preview=True)
+
 
     return out, lay, evs
 
@@ -250,65 +248,6 @@ def _draw_seams(canvas: np.ndarray, patches: list[Patch], masks: list[np.ndarray
         keep = (gx >= 0) & (gy >= 0) & (gx < canvas.shape[1]) & (gy < canvas.shape[0])
         over[gy[keep], gx[keep]] = palette[k % len(palette)]
     return cv2.addWeighted(canvas, 0.45, over, 0.55, 0)
-
-
-def fill_holes(img: np.ndarray, lay: PanoLayout, radius_ratio: float = 0.05, is_preview: bool = False) -> np.ndarray:
-    """천정/삼각대 자국과 가장자리 얇은 검은 줄(렌더링 결함)을 주변 픽셀로 메운다."""
-    h, w = img.shape[:2]
-    mask = np.zeros((h, w), np.uint8)
-    
-    # 1. 천정 (삼각대) 마스크
-    if lay.projection == "equirect":
-        rh = max(1, int(h * radius_ratio))
-        mask[-rh:, :] = 255
-    else:
-        from .camera import rays_to_pano
-        nadir = rays_to_pano(lay.projection, np.array([[0.0, 1.0, 0.0]]), lay.full_w, lay.full_h, lay.hfov, lay.center)
-        nx, ny = nadir[0]
-        nx -= lay.x0
-        ny -= lay.y0
-        
-        if 0 <= nx < w and 0 <= ny < h:
-            radius = int(max(w, h) * radius_ratio)
-            cv2.circle(mask, (int(nx), int(ny)), radius, 255, -1)
-
-    # 2. 얇은 검은 줄 (경계 아티팩트) 마스크
-    # 미리보기든 최종이든 RGB 가 모두 0인 영역을 찾는다.
-    black = (img[:, :, 0] == 0) & (img[:, :, 1] == 0) & (img[:, :, 2] == 0)
-    
-    # 너무 넓은 허공까지 다 칠하면 한세월이므로, 실제 그림이 있는 곳에서
-    # 조금만 뻗어나간 얇은 줄기만 칠하도록 팽창(dilate)을 쓴다.
-    valid = (~black).astype(np.uint8) * 255
-    kern = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 21))
-    valid_expanded = cv2.dilate(valid, kern)
-    
-    # 진짜 그림 영역 근처에 있는 검은 픽셀들만 마스크에 추가
-    mask[(black) & (valid_expanded > 0)] = 255
-
-    if not mask.any():
-        return img
-    
-    # 거대한 캔버스 전체를 한 번에 인페인트하면 기가픽셀에서 터지므로, 구역별로 쪼개서 칠한다.
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, 8, cv2.CV_32S)
-    for i in range(1, num_labels):
-        x = stats[i, cv2.CC_STAT_LEFT]
-        y = stats[i, cv2.CC_STAT_TOP]
-        w_box = stats[i, cv2.CC_STAT_WIDTH]
-        h_box = stats[i, cv2.CC_STAT_HEIGHT]
-        
-        # 팽창 크기만큼 여유를 둔다
-        pad = int(max(w_box, h_box) * 0.1) + 5
-        x0, y0 = max(0, x - pad), max(0, y - pad)
-        x1, y1 = min(w, x + w_box + pad), min(h, y + h_box + pad)
-        
-        crop = img[y0:y1, x0:x1].copy()
-        crop_mask = mask[y0:y1, x0:x1]
-        
-        repaired = cv2.inpaint(crop, crop_mask, 5, cv2.INPAINT_TELEA)
-        img[y0:y1, x0:x1] = repaired
-        
-    return img
-
 
 def extend_uncovered(canvas, covered, feather: float = 1.5) -> None:
     """사진이 덮지 않은 곳을 가장 가까운 덮인 화소 색으로 채운다 (제자리 수정).
@@ -638,11 +577,6 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
         if s.fill_gaps:
             tick("save", 0.95, "빈 곳 채우는 중…")
             extend_uncovered(canvas, covered)
-            canvas.flush()
-
-        if project.settings.patch_nadir:
-            tick("save", 0.96, "천정 삼각대 지우는 중…")
-            fill_holes(canvas, lay, is_preview=False)
             canvas.flush()
 
         tick("save", 0.97, "파일로 쓰는 중…")

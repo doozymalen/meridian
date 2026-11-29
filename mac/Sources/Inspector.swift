@@ -35,7 +35,6 @@ final class InspectorViewController: NSViewController {
     private let exposurePopup = NSPopUpButton()
     private let wbCheck = NSButton(checkboxWithTitle: "화이트밸런스까지 맞추기", target: nil, action: nil)
     private let vigCheck = NSButton(checkboxWithTitle: "비네팅 보정", target: nil, action: nil)
-    private let patchNadirCheck = NSButton(checkboxWithTitle: "천정/삼각대 자국 자동 복구", target: nil, action: nil)
     private let fillGapsCheck = NSButton(checkboxWithTitle: "빈 곳 채우기", target: nil, action: nil)
     private let lowFreqSlider = NSSlider()
     private let lowFreqValue = NSTextField(labelWithString: "100%")
@@ -333,7 +332,6 @@ final class InspectorViewController: NSViewController {
 
         wbCheck.target = self; wbCheck.action = #selector(wbChanged)
         vigCheck.target = self; vigCheck.action = #selector(vigChanged)
-        patchNadirCheck.target = self; patchNadirCheck.action = #selector(patchNadirChanged)
         fillGapsCheck.target = self; fillGapsCheck.action = #selector(fillGapsChanged)
         fillGapsCheck.toolTip = "사진이 없는 곳을 주변 색으로 메웁니다. "
             + "실제로 찍힌 내용이 아니므로, 어디를 못 찍었는지 보려면 끄세요."
@@ -351,7 +349,7 @@ final class InspectorViewController: NSViewController {
             row("블렌딩", blendPopup),
             row("노출", exposurePopup),
             row("밝기 기울기", lf),
-            wbCheck, vigCheck, patchNadirCheck, fillGapsCheck
+            wbCheck, vigCheck, fillGapsCheck
         ]))
     }
 
@@ -443,7 +441,6 @@ final class InspectorViewController: NSViewController {
         exposurePopup.selectItem(at: s.exposure == "auto" ? 0 : 1)
         wbCheck.state = s.perChannel ? .on : .off
         vigCheck.state = s.vignetting ? .on : .off
-        patchNadirCheck.state = s.patchNadir ? .on : .off
         fillGapsCheck.state = s.fillGaps ? .on : .off
         lowFreqSlider.doubleValue = s.lowFreq * 100
         lowFreqValue.stringValue = "\(Int(s.lowFreq * 100))%"
@@ -525,10 +522,6 @@ final class InspectorViewController: NSViewController {
         onSetting?("fill_gaps", fillGapsCheck.state == .on)
     }
 
-    @objc private func patchNadirChanged() {
-        guard !suppress else { return }
-        onSetting?("patch_nadir", patchNadirCheck.state == .on)
-    }
     @objc private func lowFreqChanged() {
         lowFreqValue.stringValue = "\(Int(lowFreqSlider.doubleValue))%"
         guard !suppress, NSApp.currentEvent?.type != .leftMouseDragged else { return }

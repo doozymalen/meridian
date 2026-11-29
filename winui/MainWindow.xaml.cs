@@ -202,7 +202,6 @@ public sealed partial class MainWindow : Window
             ExposureCombo.SelectedIndex = SettingStr("exposure", "none") == "auto" ? 0 : 1;
             WbCheck.IsChecked = SettingBool("per_channel");
             VigCheck.IsChecked = SettingBool("vignetting");
-            NadirCheck.IsChecked = SettingBool("patch_nadir");
             FillGapsCheck.IsChecked = SettingBool("fill_gaps");
             QualitySlider.Value = Setting("quality", 94);
             FormatCombo.SelectedIndex = SettingStr("format", "jpg") switch { "tif" => 1, "png" => 2, _ => 0 };
@@ -813,7 +812,6 @@ public sealed partial class MainWindow : Window
     }
     private void Wb_Click(object s, RoutedEventArgs e) => _ = ApplySettingAsync("per_channel", WbCheck.IsChecked == true);
     private void Vig_Click(object s, RoutedEventArgs e) => _ = ApplySettingAsync("vignetting", VigCheck.IsChecked == true);
-    private void Nadir_Click(object s, RoutedEventArgs e) => _ = ApplySettingAsync("patch_nadir", NadirCheck.IsChecked == true);
     private void FillGaps_Click(object s, RoutedEventArgs e) => _ = ApplySettingAsync("fill_gaps", FillGapsCheck.IsChecked == true);
     private void Quality_Changed(object s, RangeBaseValueChangedEventArgs e)
         => _ = ApplySettingAsync("quality", (int)QualitySlider.Value);
