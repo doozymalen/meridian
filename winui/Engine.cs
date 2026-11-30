@@ -64,22 +64,35 @@ public sealed class Engine : IDisposable
         psi.Environment["MERIDIAN_ENGINE_ONLY"] = "1";
         psi.Environment["MERIDIAN_PORT"] = Port.ToString();
         psi.Environment["MERIDIAN_PARENT_PID"] = Environment.ProcessId.ToString();
-        _proc = Process.Start(psi);
+        _proc = Process.Start(psi) ?? throw new Exception("엔진 프로세스를 시작할 수 없습니다");
 
         // 엔진이 대답하기 시작할 때까지 기다린다. 첫 실행은 풀어 놓는 데 시간이 걸린다.
         for (int i = 0; i < 400; i++)
         {
-            if (_proc is { HasExited: true })
+            if (_proc.HasExited)
+            {
+                CleanupProcess();
                 throw new Exception("엔진이 시작하자마자 종료됐습니다");
+            }
             try
             {
-                using var r = await _http.GetAsync($"{Base}/api/project");
+                using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(2));
+                using var r = await _http.GetAsync($"{Base}/api/project", cts.Token);
                 if (r.IsSuccessStatusCode) return;
             }
             catch { /* 아직 안 떴다 */ }
             await Task.Delay(150);
         }
+        CleanupProcess();
         throw new TimeoutException("엔진이 응답하지 않습니다");
+    }
+
+    private void CleanupProcess()
+    {
+        try { if (_proc is { HasExited: false }) _proc.Kill(entireProcessTree: true); } catch { }
+        try { _proc?.Dispose(); } catch { }
+        _proc = null;
+        Port = 0;
     }
 
     // ---------------------------------------------------------------- 기본 통신
@@ -174,7 +187,7 @@ public sealed class Engine : IDisposable
 
     public void Dispose()
     {
-        try { if (_proc is { HasExited: false }) _proc.Kill(entireProcessTree: true); } catch { }
+        CleanupProcess();
         _http.Dispose();
     }
 }

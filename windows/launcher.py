@@ -47,9 +47,11 @@ def app_window_command(url: str) -> list[str] | None:
         Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
         / "Google/Chrome/Application/chrome.exe",
     ]
+    profile = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Meridian" / "webview"
+    profile.mkdir(parents=True, exist_ok=True)
     for exe in candidates:
         if exe.exists():
-            return [str(exe), f"--app={url}", "--window-size=1280,860"]
+            return [str(exe), f"--app={url}", f"--user-data-dir={profile}", "--window-size=1280,860"]
     return None
 
 

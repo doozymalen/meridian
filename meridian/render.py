@@ -19,6 +19,7 @@ import math
 import os
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -149,10 +150,15 @@ def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
     canvas = (lay.x0 - pad, lay.y0, lay.w + 2 * pad, lay.h)
 
     patches: list[Patch] = []
-    
-    def _warp_one(k: int, i: int) -> Patch | None:
+    stop = threading.Event()
+    counter = itertools.count(1)
+
+    def _warp_one(i: int) -> Patch | None:
+        if stop.is_set():
+            return None
+        n = next(counter)
         if progress:
-            progress("warp", (k + 1) / len(ids), f"워핑 {k + 1}/{len(ids)}")
+            progress("warp", n / len(ids), f"워핑 {n}/{len(ids)}")
         src = project.images[i]
         proxy, _ = build_proxy(src.path, cache_dir)
         vig, expo, flare = project.photometric_for(i)
@@ -164,14 +170,19 @@ def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
             return Patch(i, img, mask, corner)
         return None
 
-    import os
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import as_completed
     with ThreadPoolExecutor(max_workers=sysmem.workers(80)) as pool:
-        futures = [pool.submit(_warp_one, k, i) for k, i in enumerate(ids)]
-        for fut in as_completed(futures):
-            res = fut.result()
-            if res:
-                patches.append(res)
+        futures = [pool.submit(_warp_one, i) for i in ids]
+        try:
+            for fut in as_completed(futures):
+                res = fut.result()
+                if res:
+                    patches.append(res)
+        except BaseException:
+            stop.set()
+            for f in futures:
+                f.cancel()
+            raise
                 
     # 순서 보장 (나중에 문제 생기지 않도록 원래 순서대로 정렬)
     patches.sort(key=lambda p: p.image_id)
@@ -367,6 +378,9 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
     tick("plan", 0.02, "노출과 이음선 계산 중…")
     guide_scale = min(1.0, 1800.0 / max(lay.w, lay.h))
     guide_lay = lay.scaled(guide_scale)
+    guide_pad = guide_lay.wrap_pad()
+    guide_canvas = (guide_lay.x0 - guide_pad, guide_lay.y0,
+                    guide_lay.w + 2 * guide_pad, guide_lay.h)
     guides: dict[int, tuple[np.ndarray, tuple[int, int]]] = {}
 
     def guide_patch(i: int) -> Patch | None:
@@ -376,7 +390,7 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
         proxy = photometric.apply(proxy, vig, (src.width, src.height), expo, flare)
         img, mask, corner = warp_image(
             proxy, project.params[i], project.lenses[project.params[i].lens_id],
-            guide_lay, src_size=(src.width, src.height), interp=cv2.INTER_LINEAR)
+            guide_lay, src_size=(src.width, src.height), roi=guide_canvas, interp=cv2.INTER_LINEAR)
         return Patch(i, img, mask, corner) if (mask.size and mask.any()) else None
 
     with ThreadPoolExecutor(max_workers=_decode_workers()) as ex:
@@ -394,14 +408,13 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
     fields: dict = {}
     if s.low_freq > 0 and len(gpatches) > 1:
         tick("plan", 0.05, "밝기 기울기 맞추는 중…")
-        fields = match_low_frequency(gpatches, (guide_lay.x0, guide_lay.y0,
-                                                guide_lay.w, guide_lay.h),
+        fields = match_low_frequency(gpatches, guide_canvas,
                                      strength=s.low_freq, return_fields=True,
-                                     wrap_width=guide_lay.full_w if guide_lay.wraps else 0) or {}
+                                     wrap_width=guide_lay.full_w if guide_pad else 0) or {}
 
     if s.seam != "none" and len(gpatches) > 1:
-        distance_partition(gpatches, (guide_lay.x0, guide_lay.y0, guide_lay.w, guide_lay.h),
-                           wrap_width=guide_lay.full_w if guide_lay.wraps else 0)
+        distance_partition(gpatches, guide_canvas,
+                           wrap_width=guide_lay.full_w if guide_pad else 0)
         if s.seam in ("dp_color_grad", "graphcut"):
             find_seams(gpatches, s.seam, work_scale=1.0)
     for p in gpatches:
@@ -409,7 +422,7 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
     del gpatches
 
     # 2) 캔버스를 디스크에 잡는다 — 기가픽셀도 메모리를 넘기지 않는다
-    canvas_path = Path(cache_dir) / f"canvas_{abs(hash(str(out_path)))}.dat"
+    canvas_path = Path(cache_dir) / f"canvas_{uuid.uuid4().hex[:12]}.dat"
     canvas = np.memmap(canvas_path, dtype=np.uint8, mode="w+", shape=(lay.h, lay.w, 3))
     covered = np.memmap(canvas_path.with_suffix(".mask"), dtype=np.uint8,
                         mode="w+", shape=(lay.h, lay.w))
@@ -529,7 +542,8 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
                             project.exposure_ev)
             if i in fields:
                 p.image = apply_field(p.image, p.corner, fields[i],
-                                      (guide_lay.x0, guide_lay.y0))
+                                      (guide_canvas[0], guide_canvas[1]),
+                                      coord_scale=guide_scale)
             patches.append(p)
 
         if not patches:
@@ -547,28 +561,28 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
 
     prev_cv_threads = cv2.getNumThreads()
     try:
-      try:
-        if workers > 1:
-            # 타일마다 스레드를 쓰는 동안 OpenCV 가 또 코어를 나눠 가지면
-            # 서로 밀어내기만 한다. 바깥 병렬이 더 크게 이긴다.
-            cv2.setNumThreads(1)
-            with ThreadPoolExecutor(max_workers=workers) as ex:
-                futures = [ex.submit(do_tile, t) for t in tiles]
-                try:
-                    for fut in futures:
-                        fut.result()      # 예외(취소 포함)를 여기서 받는다
-                except BaseException:
-                    # 취소라면 남은 수백 개 타일을 기다려 줄 이유가 없다
-                    stop.set()
-                    for f in futures:
-                        f.cancel()
-                    raise
-        else:
-            for t in tiles:
-                do_tile(t)
-      finally:
-        cv2.setNumThreads(prev_cv_threads)
-        cache.clear()
+        try:
+            if workers > 1:
+                # 타일마다 스레드를 쓰는 동안 OpenCV 가 또 코어를 나눠 가지면
+                # 서로 밀어내기만 한다. 바깥 병렬이 더 크게 이긴다.
+                cv2.setNumThreads(1)
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    futures = [ex.submit(do_tile, t) for t in tiles]
+                    try:
+                        for fut in futures:
+                            fut.result()      # 예외(취소 포함)를 여기서 받는다
+                    except BaseException:
+                        # 취소라면 남은 수백 개 타일을 기다려 줄 이유가 없다
+                        stop.set()
+                        for f in futures:
+                            f.cancel()
+                        raise
+            else:
+                for t in tiles:
+                    do_tile(t)
+        finally:
+            cv2.setNumThreads(prev_cv_threads)
+            cache.clear()
 
         canvas.flush()
         covered.flush()
@@ -729,7 +743,6 @@ def _apply_guide_mask(mask: np.ndarray, corner: tuple[int, int],
     # 이 조각이 가이드 좌표계에서 차지하는 영역
     gx = corner[0] * guide_scale - gcorner[0]
     gy = corner[1] * guide_scale - gcorner[1]
-    gw, gh = w * guide_scale, h * guide_scale
     M = np.array([[1.0 / guide_scale, 0.0, -gx / guide_scale],
                   [0.0, 1.0 / guide_scale, -gy / guide_scale]], np.float32)
     up = cv2.warpAffine(gmask, M, (w, h), flags=cv2.INTER_LINEAR,

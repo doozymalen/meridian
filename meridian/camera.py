@@ -104,7 +104,7 @@ def distort_forward(r_norm: np.ndarray, a: float, b: float, c: float) -> np.ndar
     return ((a * r_norm + b) * r_norm + c) * r_norm + d
 
 
-def lens_inverse_lut(a: float, b: float, c: float, r_max: float = 2.5,
+def lens_inverse_lut(a: float, b: float, c: float, r_max: float = 3.0,
                      samples: int = 4096) -> tuple[np.ndarray, np.ndarray]:
     """이상 반경 -> 실측 반경 역변환용 단조 LUT 를 만든다.
 
@@ -144,7 +144,7 @@ def pixels_to_rays(pts: np.ndarray, lens: Lens, width: int, height: int,
     rot 을 주면 월드 좌표까지, 없으면 카메라 좌표까지만 변환한다.
     """
     pts = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
-    norm = min(width, height) / 2.0
+    norm = max(min(width, height) / 2.0, 1e-6)
     f = lens.focal_px(width, height)
 
     x = pts[:, 0] - width / 2.0 + 0.5 - lens.cx
@@ -197,7 +197,7 @@ def rays_to_pixels(rays: np.ndarray, lens: Lens, width: int, height: int,
         v = v @ rot                                    # 월드 -> 카메라 (R.T @ v)
     v = v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-12)
 
-    norm = min(width, height) / 2.0
+    norm = max(min(width, height) / 2.0, 1e-6)
     f = lens.focal_px(width, height)
     xs, ys, zs = v[:, 0], v[:, 1], v[:, 2]
     rxy = np.hypot(xs, ys)
@@ -232,13 +232,14 @@ def rays_to_pixels(rays: np.ndarray, lens: Lens, width: int, height: int,
         if lut is None:
             lut = lens_inverse_lut(lens.a, lens.b, lens.c)
         r_i_tab, r_m_tab = lut
-        r_i = np.hypot(x, y) / norm
-        inside = r_i <= r_i_tab[-1]
-        r_m = np.interp(r_i, r_i_tab, r_m_tab)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            k = np.where(r_i > 1e-12, r_m / np.maximum(r_i, 1e-12), 1.0)
-        x, y = x * k, y * k
-        valid &= inside
+        if len(r_i_tab) >= 2:
+            r_i = np.hypot(x, y) / norm
+            inside = r_i <= r_i_tab[-1]
+            r_m = np.interp(r_i, r_i_tab, r_m_tab)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                k = np.where(r_i > 1e-12, r_m / np.maximum(r_i, 1e-12), 1.0)
+            x, y = x * k, y * k
+            valid &= inside
 
     y = y - lens.shear_y * x
     x = x - lens.shear_x * y
@@ -260,6 +261,8 @@ def pano_grid_to_rays(proj: PanoProjection, pano_w: int, pano_h: int,
     반환은 (H, W, 3) 광선과 (H, W) 유효 마스크.
     """
     x0, y0, w, h = roi if roi else (0, 0, pano_w, pano_h)
+    pano_w = max(int(pano_w), 1)
+    pano_h = max(int(pano_h), 1)
     xs = (np.arange(x0, x0 + w, dtype=np.float64) - pano_w / 2.0 + 0.5)
     ys = (np.arange(y0, y0 + h, dtype=np.float64) - pano_h / 2.0 + 0.5)
     gx, gy = np.meshgrid(xs, ys)

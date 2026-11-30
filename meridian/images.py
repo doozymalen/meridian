@@ -9,7 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import sys
+import threading
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -114,12 +117,20 @@ def read_image(path: Path | str, half_size: bool = False) -> np.ndarray:
 
 
 def _apply_exif_rotation(img: np.ndarray, path: Path) -> np.ndarray:
-    """IMREAD_IGNORE_ORIENTATION 으로 읽었으므로 방향을 직접 적용한다."""
+    """IMREAD_IGNORE_ORIENTATION 으로 읽었으므로 EXIF 1~8 방향을 모두 정확히 적용한다."""
     orient = read_exif(path).get("orientation", 1)
+    if orient == 2:
+        return cv2.flip(img, 1)
     if orient == 3:
         return cv2.rotate(img, cv2.ROTATE_180)
+    if orient == 4:
+        return cv2.flip(img, 0)
+    if orient == 5:
+        return cv2.transpose(img)
     if orient == 6:
         return cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
+    if orient == 7:
+        return cv2.flip(cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE), 1)
     if orient == 8:
         return cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
     return img
@@ -139,17 +150,25 @@ def read_size(path: Path | str) -> tuple[int, int]:
             # postprocess 가 이미 회전을 넣으므로 EXIF 방향은 보지 않는다.
             return w, h
 
-    from PIL import Image
-    with Image.open(path) as im:
-        w, h = im.size
-    if read_exif(path).get("orientation", 1) in (5, 6, 7, 8):
-        w, h = h, w
-    return int(w), int(h)
+    try:
+        from PIL import Image
+        # 대형 파노라마/기가픽셀 입력에서도 DecompressionBombError 가 나지 않게 해제한다.
+        Image.MAX_IMAGE_PIXELS = None
+        with Image.open(path) as im:
+            w, h = im.size
+        if read_exif(path).get("orientation", 1) in (5, 6, 7, 8):
+            w, h = h, w
+        return int(w), int(h)
+    except Exception:
+        # .hdr / .exr 처럼 Pillow 가 못 여는 형식은 OpenCV 디코딩으로 크기를 얻는다.
+        img = read_image(path)
+        return int(img.shape[1]), int(img.shape[0])
 
 
 # ---------------------------------------------------------------- EXIF
 
-_exif_cache: dict[str, dict] = {}
+_exif_cache: dict[tuple[str, int, int], dict] = {}
+_exif_lock = threading.Lock()
 
 
 # 캐논 CR3 의 메타데이터 상자 식별자
@@ -162,17 +181,26 @@ def _bmff_boxes(fh, start: int, end: int):
     pos = start
     while pos + 8 <= end:
         fh.seek(pos)
-        size, typ = struct.unpack(">I4s", fh.read(8))
+        hdr = fh.read(8)
+        if len(hdr) < 8:
+            return
+        size, typ = struct.unpack(">I4s", hdr)
         head = 8
         if size == 1:
-            size = struct.unpack(">Q", fh.read(8))[0]
+            if pos + 16 > end:
+                return
+            ext = fh.read(8)
+            if len(ext) < 8:
+                return
+            size = struct.unpack(">Q", ext)[0]
             head = 16
         elif size == 0:
             size = end - pos
         if size < head:
             return
-        yield typ, pos + head, pos + size
-        pos += size
+        box_end = min(pos + size, end)
+        yield typ, pos + head, box_end
+        pos = box_end
 
 
 def _cr3_tags(path: Path) -> dict:
@@ -215,12 +243,32 @@ def _cr3_tags(path: Path) -> dict:
     return tags
 
 
+def _exif_cache_key(path: Path) -> tuple[str, int, int]:
+    try:
+        st = path.stat()
+        return (str(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return (str(path), -1, -1)
+
+
+def invalidate_exif_cache(path: Path | str | None = None) -> None:
+    with _exif_lock:
+        if path is None:
+            _exif_cache.clear()
+        else:
+            s = str(Path(path))
+            for k in [k for k in _exif_cache if k[0] == s]:
+                _exif_cache.pop(k, None)
+
+
 def read_exif(path: Path | str) -> dict:
     """스티칭에 필요한 EXIF 항목만 추린다."""
     path = Path(path)
-    key = str(path)
-    if key in _exif_cache:
-        return _exif_cache[key]
+    key = _exif_cache_key(path)
+    with _exif_lock:
+        hit = _exif_cache.get(key)
+        if hit is not None:
+            return hit
 
     out: dict = {}
     try:
@@ -236,7 +284,8 @@ def read_exif(path: Path | str) -> dict:
                 return None
             try:
                 r = v.values[0]
-                return float(r.num) / float(r.den) if hasattr(r, "den") else float(r)
+                val = float(r.num) / float(r.den) if hasattr(r, "den") else float(r)
+                return val if math.isfinite(val) else None
             except Exception:
                 return None
 
@@ -264,7 +313,10 @@ def read_exif(path: Path | str) -> dict:
         pass
 
     out.setdefault("orientation", 1)
-    _exif_cache[key] = out
+    with _exif_lock:
+        if len(_exif_cache) >= 2048:
+            _exif_cache.clear()
+        _exif_cache[key] = out
     return out
 
 
@@ -278,15 +330,19 @@ def estimate_hfov(path: Path | str, width: int, height: int) -> tuple[float, str
     portrait = height > width
 
     f35 = ex.get("focal_35")
-    if f35 and f35 > 1:
+    if f35 and math.isfinite(f35) and f35 > 1:
         # 35mm 환산은 36x24 프레임 기준. 세로 사진이면 짧은 변이 가로가 된다.
         frame = 24.0 if portrait else 36.0
         return float(math.degrees(2 * math.atan(frame / (2 * f35)))), f"EXIF 35mm 환산 {f35:.0f}mm"
 
     f = ex.get("focal_length")
     fp_res, fp_unit, exif_w = ex.get("fp_x_res"), ex.get("fp_unit"), ex.get("exif_w")
-    if f and fp_res and exif_w and fp_res > 0:
-        unit_mm = {2: 25.4, 3: 10.0, 4: 1.0, 5: 0.001}.get(int(fp_unit or 2), 25.4)
+    if (f and math.isfinite(f) and f > 0
+            and fp_res and math.isfinite(fp_res) and fp_res > 0
+            and exif_w and math.isfinite(exif_w) and exif_w > 0
+            and width > 0 and height > 0):
+        u_key = int(fp_unit) if (fp_unit and math.isfinite(fp_unit)) else 2
+        unit_mm = {2: 25.4, 3: 10.0, 4: 1.0, 5: 0.001}.get(u_key, 25.4)
         sensor_w = exif_w / fp_res * unit_mm
         if 1.0 < sensor_w < 100.0:
             if portrait:                 # 센서 긴 변 -> 짧은 변(=사진의 가로)
@@ -294,7 +350,7 @@ def estimate_hfov(path: Path | str, width: int, height: int) -> tuple[float, str
             return float(math.degrees(2 * math.atan(sensor_w / (2 * f)))), \
                 f"EXIF 초점거리 {f:.0f}mm + 센서 {sensor_w:.1f}mm"
 
-    if f and f > 1:
+    if f and math.isfinite(f) and f > 1:
         # 크롭바디(1.5x)를 가정한 마지막 수단
         frame = (24.0 if portrait else 36.0) / 1.5
         return float(math.degrees(2 * math.atan(frame / (2 * f)))), f"초점거리 {f:.0f}mm, 크롭 1.5x 가정"
@@ -314,6 +370,23 @@ def cache_key(path: Path | str, tag: str) -> str:
     return hashlib.sha1(sig.encode()).hexdigest()[:20]
 
 
+def _atomic_imwrite_jpg(dst: Path, img: np.ndarray, quality: int) -> None:
+    tmp = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex[:8]}.tmp.jpg")
+    try:
+        if not imwrite(tmp, img, [cv2.IMWRITE_JPEG_QUALITY, quality]):
+            return
+        try:
+            os.replace(tmp, dst)
+        except OSError:
+            if not dst.exists():
+                raise
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def build_proxy(path: Path | str, cache_dir: Path, max_dim: int = PROXY_MAX) -> tuple[np.ndarray, Path]:
     """축소본을 만들고 캐시에 저장한다. 이미 있으면 그대로 읽는다."""
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -330,19 +403,20 @@ def build_proxy(path: Path | str, cache_dir: Path, max_dim: int = PROXY_MAX) -> 
     if scale < 1.0:
         interp = cv2.INTER_AREA
         src = cv2.resize(src, (max(1, round(w * scale)), max(1, round(h * scale))), interpolation=interp)
-    imwrite(dst, src, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    _atomic_imwrite_jpg(dst, src, 92)
     return src, dst
 
 
 def build_thumb(path: Path | str, cache_dir: Path) -> Path:
     cache_dir.mkdir(parents=True, exist_ok=True)
     dst = cache_dir / f"{cache_key(path, 'thumb')}.jpg"
-    if not dst.exists():
-        proxy, _ = build_proxy(path, cache_dir)
-        h, w = proxy.shape[:2]
-        s = min(1.0, THUMB_MAX / max(w, h))
-        t = cv2.resize(proxy, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA)
-        imwrite(dst, t, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if dst.exists() and dst.stat().st_size > 0:
+        return dst
+    proxy, _ = build_proxy(path, cache_dir)
+    h, w = proxy.shape[:2]
+    s = min(1.0, THUMB_MAX / max(w, h))
+    t = cv2.resize(proxy, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA)
+    _atomic_imwrite_jpg(dst, t, 85)
     return dst
 
 

@@ -24,35 +24,52 @@ final class Engine {
         }
     }
 
+    private let stateLock = NSLock()
     private var process: Process?
     private(set) var port: Int = 0
     private let session: URLSession
+    private let probeSession: URLSession
 
     init() {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 600
         cfg.timeoutIntervalForResource = 3600
         session = URLSession(configuration: cfg)
+
+        let pcfg = URLSessionConfiguration.ephemeral
+        pcfg.timeoutIntervalForRequest = 2
+        pcfg.timeoutIntervalForResource = 2
+        probeSession = URLSession(configuration: pcfg)
     }
 
     // MARK: - 수명 주기
 
     /// 번들 안의 파이썬으로 엔진을 띄우고 응답할 때까지 기다린다.
     func start() async throws {
-        let res = Bundle.main.resourceURL!
+        guard let res = Bundle.main.resourceURL else {
+            throw EngineError.job("앱 리소스 폴더를 찾지 못했습니다")
+        }
         let python = res.appendingPathComponent("venv/bin/python")
         guard FileManager.default.isExecutableFile(atPath: python.path) else {
             throw EngineError.job("번들 안에서 파이썬을 찾지 못했습니다:\n\(python.path)")
         }
 
-        port = Self.freePort()
+        let chosenPort = Self.freePort()
         let p = Process()
         p.executableURL = python
-        p.arguments = ["-m", "uvicorn", "meridian.server:app",
-                       "--host", "127.0.0.1", "--port", "\(port)",
+        // -B / -s 로 앱 번들 내부에 .pyc 를 쓰지 않아 코드 서명이 깨지는 일을 막고,
+        // 사용자 site-packages 와 외부 파이썬 환경변수를 차단한다.
+        p.arguments = ["-B", "-s", "-m", "uvicorn", "meridian.server:app",
+                       "--host", "127.0.0.1", "--port", "\(chosenPort)",
                        "--log-level", "warning"]
         p.currentDirectoryURL = res
         var env = ProcessInfo.processInfo.environment
+        for k in ["PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE",
+                  "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "DYLD_INSERT_LIBRARIES"] {
+            env.removeValue(forKey: k)
+        }
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONNOUSERSITE"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
         // OpenBLAS/OpenMP 스레드 충돌로 인한 scipy 최적화 데드락 방지
         env["OPENBLAS_NUM_THREADS"] = "1"
@@ -63,19 +80,33 @@ final class Engine {
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         try p.run()
-        process = p
+        setProcess(p, port: chosenPort)
 
         // 뜰 때까지 기다린다 (첫 실행은 임포트 때문에 몇 초 걸린다)
         for _ in 0..<160 {
-            if (try? await get("/api/project") as Project) != nil { return }
+            if let probeURL = makeURL("/api/project"),
+               let (data, resp) = try? await probeSession.data(from: probeURL),
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               (try? JSONDecoder().decode(Project.self, from: data)) != nil {
+                return
+            }
             try? await Task.sleep(nanoseconds: 150_000_000)
-            if !p.isRunning { throw EngineError.job("엔진이 시작하자마자 종료됐습니다") }
+            if !p.isRunning {
+                stop()
+                throw EngineError.job("엔진이 시작하자마자 종료됐습니다")
+            }
         }
+        stop()
         throw EngineError.job("엔진이 응답하지 않습니다")
     }
 
     func stop() {
-        guard let p = process, p.isRunning else { process = nil; return }
+        stateLock.lock()
+        let p = process
+        process = nil
+        port = 0
+        stateLock.unlock()
+        guard let p, p.isRunning else { return }
         p.terminate()
         // 곱게 끝나지 않으면 확실히 끊는다
         let deadline = Date().addingTimeInterval(3)
@@ -83,7 +114,6 @@ final class Engine {
             usleep(80_000)
         }
         if p.isRunning { kill(p.processIdentifier, SIGKILL) }
-        process = nil
     }
 
     private static func freePort() -> Int {
@@ -108,15 +138,45 @@ final class Engine {
 
     // MARK: - 요청
 
+    private func setProcess(_ p: Process?, port newPort: Int) {
+        stateLock.lock()
+        process = p
+        port = newPort
+        stateLock.unlock()
+    }
+
+    private func currentPort() -> Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return port
+    }
+
+    private func makeURL(_ path: String) -> URL? {
+        let p = currentPort()
+        guard p > 0 else { return nil }
+        return URL(string: "http://127.0.0.1:\(p)\(path)")
+    }
+
     func url(_ path: String) -> URL {
-        URL(string: "http://127.0.0.1:\(port)\(path)")!
+        makeURL(path) ?? URL(fileURLWithPath: "/")
+    }
+
+    private static func hasNonFiniteNumbers(_ value: Any) -> Bool {
+        if let d = value as? Double { return !d.isFinite }
+        if let f = value as? Float { return !f.isFinite }
+        if let arr = value as? [Any] { return arr.contains(where: hasNonFiniteNumbers) }
+        if let dict = value as? [String: Any] { return dict.values.contains(where: hasNonFiniteNumbers) }
+        return false
     }
 
     private func send(_ method: String, _ path: String, body: Any? = nil) async throws -> Data {
-        guard port > 0 else { throw EngineError.notRunning }
-        var req = URLRequest(url: url(path))
+        guard let targetURL = makeURL(path) else { throw EngineError.notRunning }
+        var req = URLRequest(url: targetURL)
         req.httpMethod = method
         if let body {
+            if Self.hasNonFiniteNumbers(body) || !JSONSerialization.isValidJSONObject(body) {
+                throw EngineError.job("잘못된 숫자 입력이 포함되었습니다")
+            }
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
@@ -127,6 +187,10 @@ final class Engine {
             throw EngineError.http(code, detail ?? "")
         }
         return data
+    }
+
+    func getData(_ path: String) async throws -> Data {
+        try await send("GET", path)
     }
 
     func get<T: Decodable>(_ path: String) async throws -> T {

@@ -22,7 +22,7 @@ def available_mb() -> int | None:
     MERIDIAN_AVAILABLE_MB 로 값을 정해 줄 수 있다 — 메모리가 작은 PC 를 흉내 내 시험할 때 쓴다.
     """
     env = os.environ.get("MERIDIAN_AVAILABLE_MB", "")
-    if env.isdigit():
+    if env.isascii() and env.isdigit():
         return int(env)
     try:
         if sys.platform == "win32":
@@ -63,7 +63,7 @@ def workers(mb_each: float, cap: int | None = None, share: float = 0.6) -> int:
     최소 1. MERIDIAN_WORKERS 가 있으면 그 값을 따른다.
     """
     env = os.environ.get("MERIDIAN_WORKERS", "")
-    if env.isdigit() and int(env) > 0:
+    if env.isascii() and env.isdigit() and int(env) > 0:
         return int(env)
     n = os.cpu_count() or 4
     if cap:
@@ -79,7 +79,7 @@ def budget_mb(want: int, share: float = 0.4) -> int:
     avail = available_mb()
     if avail is None:
         return want
-    return max(256, min(want, int(avail * share)))
+    return min(want, max(128, int(avail * share)))
 
 
 # 윈도우의 스레드 스택은 기본 1MB 다 (리눅스는 8MB). 구 전체 원판의 이음선 찾기처럼

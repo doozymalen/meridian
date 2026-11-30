@@ -36,7 +36,7 @@ if [ "${1:-}" = "--code-only" ] && [ -d "$RES/venv" ]; then
   rsync -a --exclude '__pycache__' --exclude '*.pyc' meridian web "$RES/"
   [ -f icon/meridian.icns ] && cp icon/meridian.icns "$RES/meridian.icns"
   build_ui
-  codesign --force --deep --sign - "$APP" 2>/dev/null || true
+  codesign --force --deep --sign - "$APP" || echo "   (코드 서명 경고)"
   echo "완료: $APP"
   exit 0
 fi
@@ -56,7 +56,7 @@ echo "2/6  파이썬 런타임 (이식형) 준비"
 # 실행 파일 기준 상대 경로로만 라이브러리를 찾아서 어디로 옮겨도 돈다.
 "$UV" python install 3.11 >/dev/null
 PYBASE="$("$UV" python find --python-preference only-managed 3.11)"
-PYROOT="$(cd "$(dirname "$(readlink -f "$PYBASE")")/.." && pwd)"
+PYROOT="$("$PYBASE" -c 'import os,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.executable))))')"
 rsync -a --exclude '__pycache__' --exclude '*.pyc' "$PYROOT/" "$RES/python/"
 PY="$RES/python/bin/python3.11"
 
@@ -79,7 +79,7 @@ done
 if otool -L "$PY" | grep -qE "/Library/Frameworks/Python|/opt/homebrew|/usr/local|/Users/"; then
   echo "번들 파이썬이 바깥 라이브러리를 물고 있습니다:"; otool -L "$PY"; exit 1
 fi
-if ! env -i HOME="$HOME" PATH=/usr/bin:/bin "$RES/venv/bin/python" -I -c \
+if ! env -i HOME="$HOME" PATH=/usr/bin:/bin "$RES/venv/bin/python" -B -I -c \
      "import numpy, scipy, cv2, rawpy, uvicorn, fastapi" ; then
   echo "번들 파이썬만으로 라이브러리를 불러오지 못했습니다"; exit 1
 fi

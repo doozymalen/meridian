@@ -20,9 +20,11 @@ final class CPEditorViewController: NSViewController {
     private var points: [ControlPoint] = []
     private var pairA: Int?
     private var pairB: Int?
-    private var pendingLeft: CGPoint?
+    private var pendingPt: (side: CPPairView.Side, point: CGPoint)?
     private var busy = false
+    private var pairGen = 0
     private var thumbCache: [Int: NSImage] = [:]
+    private var loadingThumbs: Set<Int> = []
 
     // MARK: - 화면
 
@@ -128,8 +130,8 @@ final class CPEditorViewController: NSViewController {
             guard let self else { return }
             if side == .left { self.leftClicked(pt, option: alt) } else { self.rightClicked(pt) }
         }
-        pair.onMovePoint = { [weak self] idx, side, pt in
-            self?.movePoint(index: idx, side: side, point: pt)
+        pair.onMovePoint = { [weak self] idx, side, isB, pt in
+            self?.movePoint(index: idx, side: side, isB: isB, point: pt)
         }
         pair.onSelect = { [weak self] idx in self?.pair.selectedIndex = idx }
     }
@@ -174,88 +176,145 @@ final class CPEditorViewController: NSViewController {
     }
 
     private func syncStrips() {
-        guard let engine else { return }
+        let validIDs = Set(images.map(\.id))
+        thumbCache = thumbCache.filter { validIDs.contains($0.key) }
+        loadingThumbs = loadingThumbs.intersection(validIDs)
         let thumb: (Int) -> NSImage? = { [weak self] id in
-            guard let self, let engine = self.engine else { return nil }
+            guard let self else { return nil }
             if let c = self.thumbCache[id] { return c }
-            let data = try? Data(contentsOf: engine.url("/api/thumb/\(id)"))
-            let img = data.flatMap(NSImage.init(data:))
-            self.thumbCache[id] = img
-            return img
+            self.fetchThumbAsync(id: id)
+            return nil
         }
-        _ = engine
         pair.leftPick = pairA
         pair.rightPick = pairB
         pair.setThumbnails(images, thumb: thumb)
         pair.revealPicks(left: pairA, right: pairB)
     }
 
+    private func fetchThumbAsync(id: Int) {
+        guard let engine, !loadingThumbs.contains(id) else { return }
+        loadingThumbs.insert(id)
+        Task { [weak self] in
+            let data = try? await engine.getData("/api/thumb/\(id)")
+            let img = data.flatMap(NSImage.init(data:))
+            await MainActor.run {
+                guard let self else { return }
+                self.loadingThumbs.remove(id)
+                guard let img, self.images.contains(where: { $0.id == id }) else { return }
+                self.thumbCache[id] = img
+                self.syncStrips()
+            }
+        }
+    }
+
     private func image(with id: Int) -> SourceImage? { images.first { $0.id == id } }
 
-    /// 프록시 사진을 읽는다.
-    ///
-    /// NSImage(contentsOf:) 로 http 주소를 바로 읽으면 이따금 빈 값이 온다.
-    /// 자료를 먼저 받아 이미지로 만들고, 한 번은 다시 시도한다. 여기서 실패하면
-    /// 칸이 통째로 비어 무엇이 잘못됐는지 알기 어려워진다.
-    private func loadProxy(_ id: Int) -> NSImage? {
-        guard let engine else { return nil }
-        let url = engine.url("/api/proxy/\(id)")
-        for _ in 0..<2 {
-            if let data = try? Data(contentsOf: url), let img = NSImage(data: data) {
+    /// 프록시 사진을 비동기로 읽는다.
+    private func loadProxyAsync(engine: Engine, id: Int) async -> NSImage? {
+        for attempt in 0..<2 {
+            if let data = try? await engine.getData("/api/proxy/\(id)"), let img = NSImage(data: data) {
                 return img
             }
-            Thread.sleep(forTimeInterval: 0.15)
+            if attempt == 0 {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
         }
         return nil
     }
 
     func loadPair() {
+        pairGen += 1
+        let gen = pairGen
+        pendingPt = nil
+        pair.pending = nil
         guard let engine, let a = pairA, let b = pairB, a != b,
               let ia = image(with: a), let ib = image(with: b) else {
             Diag.log("loadPair 건너뜀 pair=(\(pairA.map(String.init) ?? "nil"), \(pairB.map(String.init) ?? "nil"))")
+            pair.set(.left, image: nil, srcSize: CGSize(width: 1, height: 1), caption: "")
+            pair.set(.right, image: nil, srcSize: CGSize(width: 1, height: 1), caption: "")
+            points = []
+            applyMarkers()
             return
         }
         Diag.log("loadPair 실행 pair=(\(a), \(b))")
-        pendingLeft = nil
-        pair.pending = nil
-
-        pair.set(.left, image: loadProxy(ia.id),
-                 srcSize: CGSize(width: ia.width, height: ia.height),
-                 caption: "\(ia.id + 1). \(ia.name)")
-        pair.set(.right, image: loadProxy(ib.id),
-                 srcSize: CGSize(width: ib.width, height: ib.height),
-                 caption: "\(ib.id + 1). \(ib.name)")
-        reloadPoints()
+        Task { [weak self] in
+            guard let self else { return }
+            async let leftImg = loadProxyAsync(engine: engine, id: ia.id)
+            async let rightImg = loadProxyAsync(engine: engine, id: ib.id)
+            let (li, ri) = await (leftImg, rightImg)
+            guard gen == self.pairGen, self.pairA == a, self.pairB == b else { return }
+            self.pair.set(.left, image: li,
+                          srcSize: CGSize(width: ia.width, height: ia.height),
+                          caption: "\(ia.id + 1). \(ia.name)")
+            self.pair.set(.right, image: ri,
+                          srcSize: CGSize(width: ib.width, height: ib.height),
+                          caption: "\(ib.id + 1). \(ib.name)")
+            self.reloadPoints()
+        }
     }
 
     private func reloadPoints() {
         guard let engine, let a = pairA, let b = pairB else { return }
-        Task {
+        let gen = pairGen
+        Task { [weak self] in
+            guard let self else { return }
             do {
                 let list: ControlPointList = try await engine.get(
-                    "/api/control-points?pair=\(a),\(b)")
-                points = list.points
-                applyMarkers()
+                    "/api/control-points?pair=\(a),\(b)&include_lines=1")
+                guard gen == self.pairGen, self.pairA == a, self.pairB == b else { return }
+                self.points = list.points
+                if !self.pair.isDraggingMarker {
+                    self.applyMarkers()
+                }
             } catch {
-                hint.stringValue = error.localizedDescription
+                self.hint.stringValue = error.localizedDescription
             }
         }
     }
 
     private func applyMarkers() {
-        guard let a = pairA else { return }
+        var leftMarkers: [CPPairView.Marker] = []
+        var rightMarkers: [CPPairView.Marker] = []
+        for (n, c) in points.enumerated() {
+            let num = n + 1
+            if c.imgA == c.imgB {
+                let targetSide: CPPairView.Side? =
+                    c.imgA == pairA ? .left : (c.imgA == pairB ? .right : nil)
+                let mA = CPPairView.Marker(index: c.index, number: num,
+                                           point: CGPoint(x: c.xa, y: c.ya),
+                                           error: c.error, enabled: c.enabled, isB: false)
+                let mB = CPPairView.Marker(index: c.index, number: num,
+                                           point: CGPoint(x: c.xb, y: c.yb),
+                                           error: c.error, enabled: c.enabled, isB: true)
+                if targetSide == .left {
+                    leftMarkers.append(mA)
+                    leftMarkers.append(mB)
+                } else if targetSide == .right {
+                    rightMarkers.append(mA)
+                    rightMarkers.append(mB)
+                }
+            } else if let a = pairA, let b = pairB {
+                if c.imgA == a && c.imgB == b {
+                    leftMarkers.append(.init(index: c.index, number: num,
+                                             point: CGPoint(x: c.xa, y: c.ya),
+                                             error: c.error, enabled: c.enabled, isB: false))
+                    rightMarkers.append(.init(index: c.index, number: num,
+                                              point: CGPoint(x: c.xb, y: c.yb),
+                                              error: c.error, enabled: c.enabled, isB: true))
+                } else if c.imgA == b && c.imgB == a {
+                    leftMarkers.append(.init(index: c.index, number: num,
+                                             point: CGPoint(x: c.xb, y: c.yb),
+                                             error: c.error, enabled: c.enabled, isB: true))
+                    rightMarkers.append(.init(index: c.index, number: num,
+                                              point: CGPoint(x: c.xa, y: c.ya),
+                                              error: c.error, enabled: c.enabled, isB: false))
+                }
+            }
+        }
         // 화면에 보이는 번호는 이 쌍 안에서의 순번이다. 양쪽이 같은 번호·같은
         // 색을 쓰므로 어느 점과 어느 점이 짝인지 눈으로 바로 이어진다.
-        pair.setMarkers(.left, points.enumerated().map { n, c in
-            .init(index: c.index, number: n + 1,
-                  point: c.imgA == a ? CGPoint(x: c.xa, y: c.ya) : CGPoint(x: c.xb, y: c.yb),
-                  error: c.error, enabled: c.enabled)
-        })
-        pair.setMarkers(.right, points.enumerated().map { n, c in
-            .init(index: c.index, number: n + 1,
-                  point: c.imgA == a ? CGPoint(x: c.xb, y: c.yb) : CGPoint(x: c.xa, y: c.ya),
-                  error: c.error, enabled: c.enabled)
-        })
+        pair.setMarkers(.left, leftMarkers)
+        pair.setMarkers(.right, rightMarkers)
         refreshHint()
         let errs = points.filter { $0.enabled && $0.error > 0 }.map(\.error)
         if errs.isEmpty {
@@ -286,19 +345,21 @@ final class CPEditorViewController: NSViewController {
     // MARK: - 점 찍기
 
     private var kind: String {
-        ["manual", "vertical", "horizontal"][kindPopup.indexOfSelectedItem]
+        let kinds = ["manual", "vertical", "horizontal"]
+        let idx = kindPopup.indexOfSelectedItem
+        return kinds.indices.contains(idx) ? kinds[idx] : "manual"
     }
 
     private func leftClicked(_ pt: CGPoint, option: Bool) {
-        guard !busy else { return }
+        guard !busy, let a = pairA else { return }
         if kind != "manual" {
             // 수직·수평선은 같은 사진 안의 두 점을 잇는다
-            if let first = pendingLeft {
-                addPoint(a: pairA!, b: pairA!, p1: first, p2: pt, kind: kind)
-                pendingLeft = nil
+            if let first = pendingPt, first.side == .left {
+                addPoint(a: a, b: a, p1: first.point, p2: pt, kind: kind)
+                pendingPt = nil
                 pair.pending = nil
             } else {
-                pendingLeft = pt
+                pendingPt = (.left, pt)
                 pair.pending = (.left, pt)
                 hint.stringValue = "같은 사진에서 두 번째 점을 찍으세요"
             }
@@ -306,21 +367,36 @@ final class CPEditorViewController: NSViewController {
         }
 
         if option {
-            pendingLeft = pt
+            pendingPt = (.left, pt)
             pair.pending = (.left, pt)
             hint.stringValue = "오른쪽 사진에서 짝이 될 지점을 클릭하세요"
             return
         }
+        pendingPt = nil
+        pair.pending = nil
         suggestMatch(for: pt)
     }
 
     private func rightClicked(_ pt: CGPoint) {
-        guard !busy, let first = pendingLeft, let a = pairA, let b = pairB else {
+        guard !busy, let a = pairA, let b = pairB else { return }
+        if kind != "manual" {
+            if let first = pendingPt, first.side == .right {
+                addPoint(a: b, b: b, p1: first.point, p2: pt, kind: kind)
+                pendingPt = nil
+                pair.pending = nil
+            } else {
+                pendingPt = (.right, pt)
+                pair.pending = (.right, pt)
+                hint.stringValue = "같은 사진에서 두 번째 점을 찍으세요"
+            }
+            return
+        }
+        guard let first = pendingPt, first.side == .left else {
             hint.stringValue = "왼쪽 사진을 먼저 클릭하세요"
             return
         }
-        addPoint(a: a, b: b, p1: first, p2: pt, kind: "manual")
-        pendingLeft = nil
+        addPoint(a: a, b: b, p1: first.point, p2: pt, kind: "manual")
+        pendingPt = nil
         pair.pending = nil
     }
 
@@ -335,13 +411,14 @@ final class CPEditorViewController: NSViewController {
                 let raw = try await engine.postRaw("/api/control-points/suggest",
                                                    ["img_a": a, "img_b": b,
                                                     "xa": pt.x, "ya": pt.y])
+                guard self.pairA == a, self.pairB == b else { return }
                 guard let s = SuggestResult(raw) else {
                     hint.stringValue = "짝을 찾지 못했습니다"
                     return
                 }
                 if s.score < 0.45 {
                     // 자신 없으면 사람에게 맡긴다. 예측 위치로 화면만 옮겨 준다.
-                    pendingLeft = pt
+                    pendingPt = (.left, pt)
                     pair.pending = (.left, pt)
                     pair.center(.right, on: CGPoint(x: s.x, y: s.y), zoom: 1.2)
                     hint.stringValue = String(format: "자신이 없습니다 (일치도 %.2f). 직접 찍어 주세요", s.score)
@@ -373,11 +450,13 @@ final class CPEditorViewController: NSViewController {
         }
     }
 
-    private func movePoint(index: Int, side: CPPairView.Side, point: CGPoint) {
+    private func movePoint(index: Int, side: CPPairView.Side, isB: Bool, point: CGPoint) {
         guard let engine else { return }
         Task {
             do {
-                let payload: [String: Any] = side == .left ? ["xa": point.x, "ya": point.y] : ["xb": point.x, "yb": point.y]
+                let payload: [String: Any] = isB
+                    ? ["xb": point.x, "yb": point.y]
+                    : ["xa": point.x, "ya": point.y]
                 let _: ControlPoint = try await engine.patch("/api/control-points/\(index)", payload)
                 reloadPoints()
                 onChanged?()
@@ -392,7 +471,7 @@ final class CPEditorViewController: NSViewController {
         Task {
             do {
                 try await engine.delete("/api/control-points/\(idx)")
-                pair.selectedIndex = nil
+                if pair.selectedIndex == idx { pair.selectedIndex = nil }
                 hint.stringValue = "제어점 #\(idx) 삭제"
                 reloadPoints()
                 onChanged?()

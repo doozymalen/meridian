@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import json
+import os
 import time
-from dataclasses import dataclass, field, asdict
+import uuid
+from dataclasses import dataclass, field, asdict, fields
 from pathlib import Path
 
 import numpy as np
@@ -75,9 +77,9 @@ class Project:
     def next_id(self) -> int:
         return max(self.images, default=-1) + 1
 
-    def add_image(self, path: str | Path, cache_dir: Path) -> SourceImage:
-        """원본을 등록하고 화각이 비슷한 기존 렌즈에 묶는다."""
-        img = register(path, self.next_id(), cache_dir)
+    def attach_image(self, img: SourceImage) -> SourceImage:
+        """이미 디코딩/등록된 SourceImage 를 프로젝트에 붙인다."""
+        img.id = self.next_id()
         self.images[img.id] = img
         lens_id = self._match_lens(img)
         self.params[img.id] = ImageParams(lens_id=lens_id)
@@ -85,6 +87,11 @@ class Project:
             self.anchor = img.id
         self.modified = time.time()
         return img
+
+    def add_image(self, path: str | Path, cache_dir: Path) -> SourceImage:
+        """원본을 등록하고 화각이 비슷한 기존 렌즈에 묶는다."""
+        img = register(path, 0, cache_dir)
+        return self.attach_image(img)
 
     def _match_lens(self, img: SourceImage) -> int:
         """같은 렌즈로 찍은 사진은 파라미터를 공유해야 왜곡 추정이 안정적이다."""
@@ -106,10 +113,17 @@ class Project:
         self.images.pop(image_id, None)
         self.params.pop(image_id, None)
         self.exposure_ev.pop(image_id, None)
+        self.photo_exposure.pop(image_id, None)
+        self.photo_flare.pop(image_id, None)
         self.control_points = [c for c in self.control_points
                                if c.img_a != image_id and c.img_b != image_id]
-        if self.anchor == image_id:
-            self.anchor = min(self.images) if self.images else None
+        used_lenses = {p.lens_id for p in self.params.values()}
+        for lid in [k for k in self.lenses if k not in used_lenses]:
+            self.lenses.pop(lid, None)
+            self.vignetting.pop(lid, None)
+        if self.anchor == image_id or self.anchor not in self.images:
+            active = self.active_ids
+            self.anchor = active[0] if active else (min(self.images) if self.images else None)
         self.modified = time.time()
 
     # -- 조회 -------------------------------------------------------
@@ -132,14 +146,14 @@ class Project:
         번들 조정이 이미 푼 화각이 더 정확하므로 건드리지 않는다.
         """
         import statistics
-        from .images import _exif_cache, estimate_hfov, read_exif
+        from .images import estimate_hfov, invalidate_exif_cache, read_exif
         fixed: list[int] = []
         for img in self.images.values():
             if img.exif.get("make") or img.exif.get("focal_length"):
                 continue
             if not Path(img.path).exists():
                 continue
-            _exif_cache.pop(str(Path(img.path)), None)
+            invalidate_exif_cache(img.path)
             ex = read_exif(img.path)
             if not (ex.get("make") or ex.get("focal_length")):
                 continue
@@ -221,31 +235,44 @@ class Project:
     @classmethod
     def from_dict(cls, d: dict) -> "Project":
         p = cls(name=d.get("name", "제목 없는 파노라마"))
+        img_fields = {f.name for f in fields(SourceImage)}
+        param_fields = {f.name for f in fields(ImageParams)}
+        lens_fields = {f.name for f in fields(Lens)}
+        cp_fields = {f.name for f in fields(ControlPoint)}
+        lay_fields = {f.name for f in fields(PanoLayout)}
+        vig_fields = {f.name for f in fields(Vignetting)}
+        set_fields = {f.name for f in fields(RenderSettings)}
+
         for k, v in (d.get("images") or {}).items():
             v = dict(v)
             v.pop("name", None)
             v.pop("is_raw", None)
-            p.images[int(k)] = SourceImage(**v)
+            p.images[int(k)] = SourceImage(**{a: b for a, b in v.items() if a in img_fields})
         for k, v in (d.get("params") or {}).items():
             v = dict(v)
             if "white_balance" in v and v["white_balance"] is not None:
                 v["white_balance"] = tuple(v["white_balance"])
-            p.params[int(k)] = ImageParams(**v)
-        lens_fields = set(Lens().__dict__)
+            p.params[int(k)] = ImageParams(**{a: b for a, b in v.items() if a in param_fields})
         for k, v in (d.get("lenses") or {}).items():
             p.lenses[int(k)] = Lens(**{a: b for a, b in v.items() if a in lens_fields})
-        p.control_points = [ControlPoint(**c) for c in (d.get("control_points") or [])]
+        p.control_points = [
+            ControlPoint(**{a: b for a, b in c.items() if a in cp_fields})
+            for c in (d.get("control_points") or [])
+        ]
         if d.get("layout"):
-            p.layout = PanoLayout(**d["layout"])
+            p.layout = PanoLayout(**{a: b for a, b in d["layout"].items() if a in lay_fields})
         if d.get("settings"):
-            known = {f for f in RenderSettings().__dict__}
-            p.settings = RenderSettings(**{k: v for k, v in d["settings"].items() if k in known})
+            p.settings = RenderSettings(**{k: v for k, v in d["settings"].items() if k in set_fields})
         from .blend import SAFE_SEAM_FINDERS
         if p.settings.seam not in SAFE_SEAM_FINDERS:
             p.settings.seam = "dp_color_grad"
-        p.anchor = d.get("anchor")
+        anchor = d.get("anchor")
+        p.anchor = anchor if anchor in p.images else (p.active_ids[0] if p.active_ids else (min(p.images) if p.images else None))
         p.exposure_ev = {int(k): float(v) for k, v in (d.get("exposure_ev") or {}).items()}
-        p.vignetting = {int(k): Vignetting(**v) for k, v in (d.get("vignetting") or {}).items()}
+        p.vignetting = {
+            int(k): Vignetting(**{a: b for a, b in v.items() if a in vig_fields})
+            for k, v in (d.get("vignetting") or {}).items()
+        }
         p.photo_exposure = {int(k): float(v) for k, v in (d.get("photo_exposure") or {}).items()}
         p.photo_flare = {int(k): float(v) for k, v in (d.get("photo_flare") or {}).items()}
         p.optimized = bool(d.get("optimized", False))
@@ -258,9 +285,19 @@ class Project:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self.modified = time.time()
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(path)             # 저장 중 죽어도 기존 파일이 남도록
+        payload = json.dumps(self.to_dict(), ensure_ascii=False, indent=1, allow_nan=False)
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)         # 저장 중 죽어도 기존 파일이 남도록
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     @classmethod
     def load(cls, path: Path) -> "Project":

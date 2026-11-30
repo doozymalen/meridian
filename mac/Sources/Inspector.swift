@@ -196,17 +196,17 @@ final class InspectorViewController: NSViewController {
         ]))
     }
 
-    /// 슬라이더를 끄는 동안에는 숫자만 바꾸고, 손을 뗀 순간에 적용한다.
+    /// 슬라이더를 끄는 동안에는 라이브 미리보기만 보여 주고, 손을 뗀 순간 적용한다.
     @objc private func sliderMoved(_ sender: NSSlider) {
         let field: NSTextField = sender === yawSlider ? yawField
                                : sender === pitchSlider ? pitchField : rollField
         field.stringValue = String(format: "%.1f", sender.doubleValue)
-        if NSApp.currentEvent?.type == .leftMouseUp {
-            applyOrientation()
+        let (y, p, r) = clampedOrientation()
+        let ev = NSApp.currentEvent?.type
+        if ev == .leftMouseDragged || ev == .leftMouseDown {
+            onOrientPreview?(y, p, r)
         } else {
-            onOrientPreview?(Double(yawField.stringValue) ?? 0,
-                             Double(pitchField.stringValue) ?? 0,
-                             Double(rollField.stringValue) ?? 0)
+            applyOrientation()
         }
     }
 
@@ -254,24 +254,29 @@ final class InspectorViewController: NSViewController {
         ]))
     }
 
+    private func clampedFov(_ val: Double, fallback: Double) -> Double {
+        let raw = val.isFinite ? val : fallback
+        return min(max(raw.isFinite ? raw : 60, 1), 360)
+    }
+
     private var fovValues: (Double, Double) {
-        (Double(hfovField.stringValue) ?? hfovSlider.doubleValue,
-         Double(vfovField.stringValue) ?? vfovSlider.doubleValue)
+        (clampedFov(Double(hfovField.stringValue) ?? hfovSlider.doubleValue, fallback: hfovSlider.doubleValue),
+         clampedFov(Double(vfovField.stringValue) ?? vfovSlider.doubleValue, fallback: vfovSlider.doubleValue))
     }
 
     @objc private func fovSliderMoved(_ sender: NSSlider) {
         let field = sender === hfovSlider ? hfovField : vfovField
         field.stringValue = String(format: "%.1f", sender.doubleValue)
-        if NSApp.currentEvent?.type == .leftMouseUp {
-            onFov?(fovValues.0, fovValues.1)
-        } else {
+        let ev = NSApp.currentEvent?.type
+        if ev == .leftMouseDragged || ev == .leftMouseDown {
             onFovPreview?(fovValues.0, fovValues.1)
+        } else {
+            onFov?(fovValues.0, fovValues.1)
         }
     }
 
     @objc private func fovFieldEdited() {
-        let h = min(max(Double(hfovField.stringValue) ?? hfovSlider.doubleValue, 1), hfovSlider.maxValue)
-        let v = min(max(Double(vfovField.stringValue) ?? vfovSlider.doubleValue, 1), vfovSlider.maxValue)
+        let (h, v) = fovValues
         hfovField.stringValue = String(format: "%.1f", h)
         vfovField.stringValue = String(format: "%.1f", v)
         hfovSlider.doubleValue = h
@@ -289,30 +294,47 @@ final class InspectorViewController: NSViewController {
 
     /// 적용 전 화각 값을 그대로 둔다 (다른 갱신이 옛 값으로 덮지 않게)
     func showFov(h: Double, v: Double) {
-        hfovField.stringValue = String(format: "%.1f", h)
-        vfovField.stringValue = String(format: "%.1f", v)
-        hfovSlider.doubleValue = h
-        vfovSlider.doubleValue = v
+        let ch = clampedFov(h, fallback: hfovSlider.doubleValue)
+        let cv = clampedFov(v, fallback: vfovSlider.doubleValue)
+        hfovField.stringValue = String(format: "%.1f", ch)
+        vfovField.stringValue = String(format: "%.1f", cv)
+        hfovSlider.doubleValue = ch
+        vfovSlider.doubleValue = cv
     }
 
     /// 미리보기를 끄는 동안 값만 따라 보여 준다. 적용은 하지 않는다.
     func showOrientation(yaw: Double, pitch: Double, roll: Double) {
-        yawField.stringValue = String(format: "%.1f", yaw)
-        pitchField.stringValue = String(format: "%.1f", pitch)
-        rollField.stringValue = String(format: "%.1f", roll)
+        yawField.stringValue = String(format: "%.1f", yaw.isFinite ? yaw : 0)
+        pitchField.stringValue = String(format: "%.1f", pitch.isFinite ? pitch : 0)
+        rollField.stringValue = String(format: "%.1f", roll.isFinite ? roll : 0)
         syncSlidersFromFields()
     }
 
+    private func clamped(_ val: Double?, min lo: Double, max hi: Double) -> Double {
+        guard let val, val.isFinite else { return 0 }
+        return min(max(val, lo), hi)
+    }
+
+    private func clampedOrientation() -> (Double, Double, Double) {
+        (clamped(Double(yawField.stringValue), min: -180, max: 180),
+         clamped(Double(pitchField.stringValue), min: -90, max: 90),
+         clamped(Double(rollField.stringValue), min: -180, max: 180))
+    }
+
     private func syncSlidersFromFields() {
-        yawSlider.doubleValue = Double(yawField.stringValue) ?? 0
-        pitchSlider.doubleValue = Double(pitchField.stringValue) ?? 0
-        rollSlider.doubleValue = Double(rollField.stringValue) ?? 0
+        let (y, p, r) = clampedOrientation()
+        yawSlider.doubleValue = y
+        pitchSlider.doubleValue = p
+        rollSlider.doubleValue = r
     }
 
     @objc private func applyOrientation() {
-        onOrient?(Double(yawField.stringValue) ?? 0,
-                  Double(pitchField.stringValue) ?? 0,
-                  Double(rollField.stringValue) ?? 0)
+        let (y, p, r) = clampedOrientation()
+        yawField.stringValue = String(format: "%.1f", y)
+        pitchField.stringValue = String(format: "%.1f", p)
+        rollField.stringValue = String(format: "%.1f", r)
+        syncSlidersFromFields()
+        onOrient?(y, p, r)
     }
 
     @objc private func resetOrientation() {
@@ -468,12 +490,17 @@ final class InspectorViewController: NSViewController {
         lensBox.stringValue = lines.isEmpty ? "사진을 추가하면 렌즈를 읽습니다"
                                             : lines.joined(separator: "\n")
 
-        if let l = project.layout,
-           ![yawField, pitchField, rollField].contains(where: { $0.currentEditor() != nil }) {
-            let deg = 180.0 / Double.pi
-            yawField.stringValue = String(format: "%.1f", l.centerYaw * deg)
-            pitchField.stringValue = String(format: "%.1f", l.centerPitch * deg)
-            rollField.stringValue = String(format: "%.1f", l.centerRoll * deg)
+        if ![yawField, pitchField, rollField].contains(where: { $0.currentEditor() != nil }) {
+            if let l = project.layout {
+                let deg = 180.0 / Double.pi
+                yawField.stringValue = String(format: "%.1f", l.centerYaw * deg)
+                pitchField.stringValue = String(format: "%.1f", l.centerPitch * deg)
+                rollField.stringValue = String(format: "%.1f", l.centerRoll * deg)
+            } else {
+                yawField.stringValue = "0"
+                pitchField.stringValue = "0"
+                rollField.stringValue = "0"
+            }
             syncSlidersFromFields()
         }
         // 크기는 미리보기가 아니라 layout 에서 받는다. 설정을 바꾸고 아직
@@ -485,6 +512,8 @@ final class InspectorViewController: NSViewController {
             sizeSummary.stringValue = String(format: "%.1f 메가픽셀 · 원본 %d×%d",
                                              l.megapixels, l.nativeSize.0, l.nativeSize.1)
         } else {
+            if widthField.currentEditor() == nil { widthField.stringValue = "" }
+            if heightField.currentEditor() == nil { heightField.stringValue = "" }
             sizeSummary.stringValue = "정렬 후 계산됩니다"
         }
     }
@@ -493,21 +522,31 @@ final class InspectorViewController: NSViewController {
 
     @objc private func projectionChanged() {
         guard !suppress else { return }
-        onProjection?(Projection.allCases[projectionPopup.indexOfSelectedItem])
+        let idx = projectionPopup.indexOfSelectedItem
+        guard Projection.allCases.indices.contains(idx) else { return }
+        onProjection?(Projection.allCases[idx])
     }
     @objc private func littlePlanet() { onPlanet?(-90) }
     @objc private func tunnel() { onPlanet?(90) }
     @objc private func seamChanged() {
         guard !suppress else { return }
-        onSetting?("seam", ["dp_color_grad", "graphcut", "distance", "none"][seamPopup.indexOfSelectedItem])
+        let items = ["dp_color_grad", "graphcut", "distance", "none"]
+        let idx = seamPopup.indexOfSelectedItem
+        guard items.indices.contains(idx) else { return }
+        onSetting?("seam", items[idx])
     }
     @objc private func blendChanged() {
         guard !suppress else { return }
-        onSetting?("blender", ["multiband", "feather", "none"][blendPopup.indexOfSelectedItem])
+        let items = ["multiband", "feather", "none"]
+        let idx = blendPopup.indexOfSelectedItem
+        guard items.indices.contains(idx) else { return }
+        onSetting?("blender", items[idx])
     }
     @objc private func exposureChanged() {
         guard !suppress else { return }
-        onSetting?("exposure", exposurePopup.indexOfSelectedItem == 0 ? "auto" : "none")
+        let idx = exposurePopup.indexOfSelectedItem
+        guard idx >= 0 else { return }
+        onSetting?("exposure", idx == 0 ? "auto" : "none")
     }
     @objc private func wbChanged() {
         guard !suppress else { return }
@@ -524,28 +563,40 @@ final class InspectorViewController: NSViewController {
 
     @objc private func lowFreqChanged() {
         lowFreqValue.stringValue = "\(Int(lowFreqSlider.doubleValue))%"
-        guard !suppress, NSApp.currentEvent?.type != .leftMouseDragged else { return }
+        let ev = NSApp.currentEvent?.type
+        guard !suppress, ev != .leftMouseDragged, ev != .leftMouseDown else { return }
         onSetting?("low_freq", lowFreqSlider.doubleValue / 100)
     }
     @objc private func formatChanged() {
         guard !suppress else { return }
-        let f = ["jpg", "tif", "png"][formatPopup.indexOfSelectedItem]
+        let fmts = ["jpg", "tif", "png"]
+        let idx = formatPopup.indexOfSelectedItem
+        guard fmts.indices.contains(idx) else { return }
+        let f = fmts[idx]
         qualitySlider.isEnabled = f == "jpg"
         onSetting?("format", f)
     }
     @objc private func qualityChanged() {
         qualityValue.stringValue = "\(qualitySlider.integerValue)"
-        guard !suppress, NSApp.currentEvent?.type != .leftMouseDragged else { return }
+        let ev = NSApp.currentEvent?.type
+        guard !suppress, ev != .leftMouseDragged, ev != .leftMouseDown else { return }
         onSetting?("quality", qualitySlider.integerValue)
     }
     @objc private func sizeEdited(_ sender: NSTextField) {
         guard !suppress else { return }
-        if sender === widthField, let w = Int(widthField.stringValue), w > 63 {
-            heightField.stringValue = "\(Int(Double(w) / aspect))"
-            onSetting?("out_width", w)
-        } else if sender === heightField, let h = Int(heightField.stringValue), h > 63 {
-            let w = Int(Double(h) * aspect)
+        let maxDim = 100_000
+        let safeAspect = (aspect.isFinite && aspect > 0.05) ? aspect : 2.0
+        if sender === widthField, let rawW = Int(widthField.stringValue), rawW > 63 {
+            let w = min(rawW, maxDim)
+            let h = max(64, Int((Double(w) / safeAspect).rounded()))
             widthField.stringValue = "\(w)"
+            heightField.stringValue = "\(h)"
+            onSetting?("out_width", w)
+        } else if sender === heightField, let rawH = Int(heightField.stringValue), rawH > 63 {
+            let h = min(rawH, maxDim)
+            let w = min(maxDim, max(64, Int((Double(h) * safeAspect).rounded())))
+            widthField.stringValue = "\(w)"
+            heightField.stringValue = "\(h)"
             onSetting?("out_width", w)
         }
     }

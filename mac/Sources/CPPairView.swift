@@ -15,6 +15,7 @@ final class CPPairView: NSView {
         var point: CGPoint      // 원본 픽셀 좌표
         var error: Double
         var enabled: Bool
+        var isB: Bool = false   // 서버 제어점의 xb/yb 쪽인지 (쌍 순서 뒤바꿈·선 제어점 구분)
     }
 
     enum Side { case left, right }
@@ -32,11 +33,16 @@ final class CPPairView: NSView {
 
     var onAddPoint: ((Side, CGPoint, Bool) -> Void)?
     var onSelect: ((Int) -> Void)?
-    var onMovePoint: ((Int, Side, CGPoint) -> Void)?
+    var onMovePoint: ((Int, Side, Bool, CGPoint) -> Void)?
     var selectedIndex: Int? { didSet { needsDisplay = true } }
     var leftPick: Int?
     var rightPick: Int?
     var pending: (side: Side, point: CGPoint)? { didSet { needsDisplay = true } }
+
+    var isDraggingMarker: Bool {
+        if case .moveMarker = drag { return true }
+        return false
+    }
 
     private var left = Pane()
     private var right = Pane()
@@ -60,7 +66,7 @@ final class CPPairView: NSView {
 
     private enum DragState {
         case pan(mouse: CGPoint, offset: CGPoint, side: Side)
-        case moveMarker(mouse: CGPoint, markerIndex: Int, arrayIndex: Int, side: Side)
+        case moveMarker(mouse: CGPoint, startSrc: CGPoint, markerIndex: Int, arrayIndex: Int, side: Side)
     }
     private var drag: DragState?
     private var dragMoved = false
@@ -138,6 +144,8 @@ final class CPPairView: NSView {
     // MARK: - 내용
 
     func set(_ side: Side, image: NSImage?, srcSize: CGSize, caption: String) {
+        drag = nil
+        dragMoved = false
         var p = pane(side)
         p.image = image
         p.srcSize = srcSize.width > 0 ? srcSize : CGSize(width: 1, height: 1)
@@ -151,6 +159,10 @@ final class CPPairView: NSView {
     }
 
     func setMarkers(_ side: Side, _ markers: [Marker]) {
+        if case .moveMarker(_, _, _, _, let ds) = drag, ds == side {
+            drag = nil
+            dragMoved = false
+        }
         var p = pane(side)
         p.markers = markers
         setPane(side, p)
@@ -252,7 +264,7 @@ final class CPPairView: NSView {
             let box = NSBezierPath(roundedRect: r, xRadius: 5, yRadius: 5)
             NSColor.windowBackgroundColor.setFill()
             box.fill()
-            if let img = t.image {
+            if let img = t.image, img.size.width > 0, img.size.height > 0 {
                 NSGraphicsContext.saveGraphicsState()
                 box.addClip()
                 let scale = max(r.width / img.size.width, r.height / img.size.height)
@@ -368,6 +380,7 @@ final class CPPairView: NSView {
 
     /// 커서 둘레를 크게 비춰 주는 확대경 — 한 화소를 다투는 작업이라 꼭 필요하다.
     private func drawLoupe(at c: CGPoint) {
+        guard c.y >= stripHeight else { return }
         let s = side(at: c)
         let p = pane(s)
         guard let img = p.image, p.zoom < 6 else { return }
@@ -438,7 +451,8 @@ final class CPPairView: NSView {
         if let (hit, arrayIdx) = marker(at: p, side: s) {
             selectedIndex = hit.index
             onSelect?(hit.index)
-            drag = .moveMarker(mouse: p, markerIndex: hit.index, arrayIndex: arrayIdx, side: s)
+            drag = .moveMarker(mouse: p, startSrc: hit.point,
+                               markerIndex: hit.index, arrayIndex: arrayIdx, side: s)
         } else {
             drag = .pan(mouse: p, offset: pane(s).offset, side: s)
         }
@@ -455,11 +469,25 @@ final class CPPairView: NSView {
             pn.offset = CGPoint(x: offset.x + (p.x - mouse.x), y: offset.y + (p.y - mouse.y))
             pn.userAdjusted = true
             setPane(side, pn)
-        case .moveMarker(_, _, let arrayIdx, let side):
-            dragMoved = true
-            let src = sourcePoint(side, p)
+        case .moveMarker(let mouse, let startSrc, _, let arrayIdx, let side):
+            if !dragMoved {
+                guard hypot(p.x - mouse.x, p.y - mouse.y) > 3 else {
+                    cursor = p
+                    needsDisplay = true
+                    return
+                }
+                dragMoved = true
+            }
             var pn = pane(side)
-            pn.markers[arrayIdx].point = src
+            let k = proxyScale(side)
+            let scale = pn.zoom * k
+            guard scale > 0, pn.markers.indices.contains(arrayIdx) else { break }
+            // 잡은 위치 오프셋을 보존하고 사진 범위 안으로 제한한다
+            var next = CGPoint(x: startSrc.x + (p.x - mouse.x) / scale,
+                               y: startSrc.y + (p.y - mouse.y) / scale)
+            next.x = min(max(0, next.x), pn.srcSize.width)
+            next.y = min(max(0, next.y), pn.srcSize.height)
+            pn.markers[arrayIdx].point = next
             setPane(side, pn)
         }
         
@@ -474,17 +502,18 @@ final class CPPairView: NSView {
         
         switch d {
         case .pan(_, _, let side):
-            if !dragMoved {
+            if !dragMoved, pane(side).image != nil {
                 let src = sourcePoint(side, p)
                 let size = pane(side).srcSize
                 if src.x >= 0, src.y >= 0, src.x < size.width, src.y < size.height {
                     onAddPoint?(side, src, e.modifierFlags.contains(.option))
                 }
             }
-        case .moveMarker(_, let markerIdx, let arrayIdx, let side):
-            if dragMoved {
-                let pt = pane(side).markers[arrayIdx].point
-                onMovePoint?(markerIdx, side, pt)
+        case .moveMarker(_, _, let markerIdx, let arrayIdx, let side):
+            let pn = pane(side)
+            if dragMoved, pn.image != nil, pn.markers.indices.contains(arrayIdx) {
+                let m = pn.markers[arrayIdx]
+                onMovePoint?(markerIdx, side, m.isB, m.point)
             }
         }
     }

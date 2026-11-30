@@ -6,7 +6,11 @@ enum Diag {
     static let enabled = ProcessInfo.processInfo.environment["MERIDIAN_TRACE"] == "1"
 
     static func log(_ message: @autoclosure () -> String) {
-        guard enabled else { return }
-        FileHandle.standardError.write("[trace] \(message())\n".data(using: .utf8)!)
+        guard enabled, let data = "[trace] \(message())\n".data(using: .utf8) else { return }
+        if #available(macOS 10.15.4, *) {
+            try? FileHandle.standardError.write(contentsOf: data)
+        } else {
+            FileHandle.standardError.write(data)
+        }
     }
 }

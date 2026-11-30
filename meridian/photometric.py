@@ -29,6 +29,7 @@ JPEG 값은 sRGB 감마가 걸려 있어 그대로 쓰면 곱셈 모델이 성�
 
 from __future__ import annotations
 
+import threading
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -184,7 +185,7 @@ def solve(samples: dict, image_ids: list[int], lens_of: dict[int, int],
 
     progress(frac) 가 있으면 반복마다 부른다. 거기서 예외를 던지면 중단된다.
     """
-    if not samples:
+    if not samples or not image_ids or len(samples.get("Ii", ())) == 0:
         return {}, {i: 1.0 for i in image_ids}, {i: 0.0 for i in image_ids}, 0.0
 
     from scipy.sparse import coo_matrix
@@ -328,10 +329,15 @@ def solve(samples: dict, image_ids: list[int], lens_of: dict[int, int],
     r = residual(out.x)[:len(Ii)]
     rms = float(np.sqrt(np.mean(r ** 2)))
 
+    # 잔차식에서 관측값 Ii 를 exp(expo[i]) 로 나눠 장면 밝기를 복원하므로,
+    # apply() 가 조견표에서 곱해야 할 보정 배율은 역수 exp(-expo[i]) 다.
     vignetting = {l: Vignetting(*vig[lmap[l]]) for l in lens_ids}
-    exposure = {i: float(np.exp(expo[imap[i]])) for i in image_ids}
+    exposure = {i: float(np.exp(-expo[imap[i]])) for i in image_ids}
     flares = {i: float(flare[imap[i]]) for i in image_ids}
-    med = float(np.median(list(exposure.values()))) or 1.0
+    vals = [v for v in exposure.values() if np.isfinite(v) and v > 0]
+    med = float(np.median(vals)) if vals else 1.0
+    if not np.isfinite(med) or med <= 1e-6:
+        med = 1.0
     exposure = {i: v / med for i, v in exposure.items()}
     return vignetting, exposure, flares, rms
 
@@ -339,25 +345,35 @@ def solve(samples: dict, image_ids: list[int], lens_of: dict[int, int],
 # ---------------------------------------------------------------- 적용
 
 _radius_cache: dict[tuple, np.ndarray] = {}
+_radius_lock = threading.Lock()
 
 
 def _radius2_map(shape: tuple[int, int], src_size: tuple[int, int]) -> np.ndarray:
-    """이미지 배열 크기에 맞는 정규화 반경 제곱 맵. 같은 크기는 재사용한다."""
-    key = (shape, src_size)
-    m = _radius_cache.get(key)
-    if m is not None:
-        return m
+    """이미지 배열 크기에 맞는 정규화 반경 제곱 맵. 프록시 크기는 재사용한다."""
     h, w = shape
-    # 원본 기준 정규화(min(W,H)/2)를 그대로 쓰되 배열 크기에 맞춰 환산한다
-    ys = (np.arange(h, dtype=np.float32) + 0.5) / h - 0.5
-    xs = (np.arange(w, dtype=np.float32) + 0.5) / w - 0.5
     sw, sh = src_size
-    norm = min(sw, sh) / 2.0
-    gx, gy = np.meshgrid(xs * sw, ys * sh)
-    m = ((gx ** 2 + gy ** 2) / (norm ** 2)).astype(np.float32)
-    if len(_radius_cache) > 24:
-        _radius_cache.clear()
-    _radius_cache[key] = m
+    if h <= 0 or w <= 0 or sw <= 0 or sh <= 0:
+        return np.zeros((max(1, h), max(1, w)), dtype=np.float32)
+
+    key = (shape, src_size)
+    cacheable = h * w <= 4_000_000
+    if cacheable:
+        with _radius_lock:
+            m = _radius_cache.get(key)
+            if m is not None:
+                return m
+
+    # 1차원 제곱합 브로드캐스팅으로 임시 2D 배열 5개 생성을 피한다.
+    norm2 = float((min(sw, sh) / 2.0) ** 2)
+    xs = ((np.arange(w, dtype=np.float32) + 0.5) / w - 0.5) * sw
+    ys = ((np.arange(h, dtype=np.float32) + 0.5) / h - 0.5) * sh
+    m = ((ys ** 2)[:, None] / norm2 + (xs ** 2)[None, :] / norm2).astype(np.float32)
+
+    if cacheable:
+        with _radius_lock:
+            if len(_radius_cache) >= 16:
+                _radius_cache.clear()
+            _radius_cache[key] = m
     return m
 
 

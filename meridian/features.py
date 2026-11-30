@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, asdict
@@ -175,7 +176,9 @@ def _remove_self_ambiguous(pts: np.ndarray, desc: np.ndarray,
         # → 이 특징점과 닮은 점이 여럿 있다 → 모호하다
         if ratio > ratio_thresh:
             # 물리적으로 가까운 건 같은 물체의 경계이므로 괜찮다
-            nn_idx = idx[q, 1]
+            nn_idx = int(idx[q, 1])
+            if nn_idx < 0 or nn_idx >= n:
+                continue
             spatial_dist = float(np.linalg.norm(pts[q] - pts[nn_idx]))
             if spatial_dist > min_dist:
                 keep[q] = False
@@ -185,137 +188,155 @@ def _remove_self_ambiguous(pts: np.ndarray, desc: np.ndarray,
 
 # ---------------------------------------------------------------- 후보 쌍 찾기
 
+def _match_pair_flann(desc_a: np.ndarray, tree_b, lock_b: threading.Lock,
+                      desc_b: np.ndarray, tree_a, lock_a: threading.Lock,
+                      ratio: float = 0.82) -> list[tuple[int, int]]:
+    """두 이미지 사이에서 직접 k=2 Lowe 비율 검증 + 상호 최근접 매칭을 수행한다."""
+    if len(desc_a) < 2 or len(desc_b) < 2:
+        return []
+    with lock_b:
+        idx_ab, d2_ab = tree_b.knnSearch(desc_a, 2, params=dict(checks=32))
+    with lock_a:
+        idx_ba, d2_ba = tree_a.knnSearch(desc_b, 2, params=dict(checks=32))
+
+    d2_ab = np.maximum(d2_ab, 0.0)
+    d2_ba = np.maximum(d2_ba, 0.0)
+    r2 = ratio * ratio
+
+    valid_a = (idx_ab[:, 0] >= 0) & (idx_ab[:, 1] >= 0) & (d2_ab[:, 0] <= r2 * d2_ab[:, 1])
+    valid_b = (idx_ba[:, 0] >= 0) & (idx_ba[:, 1] >= 0) & (d2_ba[:, 0] <= r2 * d2_ba[:, 1])
+
+    best_b_for_a = idx_ab[:, 0]
+    best_a_for_b = idx_ba[:, 0]
+
+    qa = np.flatnonzero(valid_a)
+    tb = best_b_for_a[qa]
+    mutual = valid_b[tb] & (best_a_for_b[tb] == qa)
+    qa, tb = qa[mutual], tb[mutual]
+    return list(zip(qa.tolist(), tb.tolist()))
+
+
+def _shortlist_pairs(usable: list[FeatureSet], max_pairs_per_image: int,
+                     progress=None, chunk: int = 8192) -> list[tuple[int, int]]:
+    """이미지가 많을 때 전역 FLANN 으로 겹칠 가능성이 높은 쌍 인덱스 (i, j) 목록을 추린다."""
+    n_img = len(usable)
+    if n_img <= 12:
+        return [(i, j) for i in range(n_img) for j in range(i + 1, n_img)]
+
+    all_desc = np.ascontiguousarray(np.vstack([s.descriptors for s in usable]), np.float32)
+    owner = np.concatenate([np.full(len(s.descriptors), i, np.int32) for i, s in enumerate(usable)])
+    n = len(all_desc)
+    k = min(32, n)
+    index = cv2.flann_Index(all_desc, dict(algorithm=1, trees=4))
+
+    pair_votes: dict[tuple[int, int], int] = defaultdict(int)
+    for start in range(0, n, chunk):
+        stop = min(n, start + chunk)
+        idx, dist = index.knnSearch(all_desc[start:stop], k, params=dict(checks=40))
+        dist = np.sqrt(np.maximum(dist, 0.0))
+        # 행마다 마지막(k번째) 거리보다 뚜렷하게 가까운 다른 이미지 이웃에만 투표한다.
+        d_floor = np.maximum(dist[:, -1:] * 0.88, 1e-6)
+        q_owners = owner[start:stop][:, None]
+        t_owners = np.where(idx >= 0, owner[np.maximum(idx, 0)], -1)
+        good = (idx >= 0) & (t_owners != q_owners) & (dist < d_floor)
+        qs, cols = np.where(good)
+        q_own = q_owners[qs, 0]
+        t_own = t_owners[qs, cols]
+        a = np.minimum(q_own, t_own)
+        b = np.maximum(q_own, t_own)
+        pairs_flat = a.astype(np.int64) * n_img + b.astype(np.int64)
+        uniq, cnts = np.unique(pairs_flat, return_counts=True)
+        for key, cnt in zip(uniq.tolist(), cnts.tolist()):
+            pair_votes[(key // n_img, key % n_img)] += cnt
+        if progress:
+            progress(stop / n, f"겹치는 쌍 후보 추리는 중… {stop * 100 // n}%")
+    del index
+
+    per_image: dict[int, list[tuple[int, tuple[int, int]]]] = defaultdict(list)
+    for pair, cnt in pair_votes.items():
+        per_image[pair[0]].append((cnt, pair))
+        per_image[pair[1]].append((cnt, pair))
+    allowed: set[tuple[int, int]] = set()
+    limit = max(max_pairs_per_image, 14)
+    for _, lst in per_image.items():
+        lst.sort(reverse=True)
+        for _, pair in lst[:limit]:
+            allowed.add(pair)
+    return sorted(allowed)
+
+
 def candidate_pairs(sets: list[FeatureSet], neighbors: int = 12,
                     min_votes: int = 8,
-                    max_pairs_per_image: int = 10,
+                    max_pairs_per_image: int = 12,
                     progress=None,
                     chunk: int = 8192) -> dict[tuple[int, int], list[tuple[int, int]]]:
-    """전역 인덱스로 겹칠 법한 쌍과 그 잠정 매칭을 찾는다.
+    """겹칠 법한 쌍과 깨끗한 쌍별 상호 최근접 매칭을 찾는다.
 
-    상호 최근접만 받아들인다. A의 특징점 a 가 B의 b 를 최근접으로 가리키고, B의 b 도 A의 a 를
-    최근접으로 가리킬 때만 유효 매칭으로 인정한다.
-
-    특징점마다 이웃을 150개까지 보므로 29장이면 이웃 목록이 수천만 개가 된다. 예전에는
-    이를 파이썬 목록으로 들고 있어 메모리를 7GB 까지 쓰고(4GB 윈도우 PC 에서 엔진이
-    죽었다) 몇 분씩 걸렸다. 이제 질의를 덩어리로 나눠 배열 연산으로 처리하고, 덩어리마다
-    '특징점 × 상대 이미지' 별 최근접·차근접만 남긴다. 결과는 예전과 같다.
-
-    progress(frac, message) 를 주면 덩어리마다 진행률을 알린다.
-
-    반환: {(a, b): [(a 쪽 특징점 인덱스, b 쪽 인덱스), ...]}  (a < b)
+    예전 전역 방식은 한 이미지에 이웃이 1개만 걸리면 Lowe 비율 검증을 건너뛰어
+    관련 없는 쌍까지 오매칭 수백 개로 넘치게 만들었고, 렌즈 왜곡이 있는 실제
+    인접 쌍이 RANSAC 을 통과하지 못해 파노라마가 조각으로 끊겼다. 이제 후보 쌍을
+    추린 뒤 쌍마다 직접 k=2 비율 검증과 상호 일관성을 수행한다.
     """
     usable = [s for s in sets if len(s.descriptors) >= 8]
     if len(usable) < 2:
         return {}
 
-    all_desc = np.ascontiguousarray(np.vstack([s.descriptors for s in usable]), np.float32)
-    owner = np.concatenate([np.full(len(s.descriptors), i, np.int32) for i, s in enumerate(usable)])
-    local = np.concatenate([np.arange(len(s.descriptors), dtype=np.int32) for s in usable])
-    n = len(all_desc)
-    n_img = len(usable)
-
-    # 겹치는 이미지들(bamboo 같이 반복 패턴)을 찾기 위해 검색 개수(k)를 넉넉하게 잡는다.
-    # 원래 neighbors * 3 + 1 이었으나 너무 작아서 반복 패턴에서 끊어지므로 150까지 허용
-    k = min(150, n)
-    index = cv2.flann_Index(all_desc, dict(algorithm=1, trees=4))   # KD-tree
-
-    # 1차: 덩어리마다 (특징점, 상대 이미지) 묶음별 최근접·차근접을 구한다.
-    # knnSearch 결과는 한 줄 안에서 거리순이므로, 같은 묶음 안에서 처음 나온 것이
-    # 최근접, 두 번째가 차근접이다. 안정 정렬을 쓰면 그 순서가 그대로 유지된다.
-    # 양방향 검사에는 모든 묶음의 (열쇠, 최근접)만 있으면 되고, 거리와 순서는 비율
-    # 검증을 통과한 후보에만 필요하다. 그래서 둘을 나눠 담아 메모리를 줄인다.
-    all_key, all_best = [], []                 # 모든 묶음: 양방향 검사용
-    c_key, c_best, c_first = [], [], []        # 비율 검증을 통과한 후보
-    for start in range(0, n, chunk):
-        stop = min(n, start + chunk)
-        idx, dist = index.knnSearch(all_desc[start:stop], k, params=dict(checks=64))
-        dist = np.sqrt(np.maximum(dist, 0.0))
-        rows = np.repeat(np.arange(start, stop, dtype=np.int64), k)
-        t = idx.reshape(-1).astype(np.int64)
-        d = dist.reshape(-1)
-        flat = np.arange(start * k, stop * k, dtype=np.int64)     # 예전 순회 순서
-        del idx, dist
-        ok = t >= 0
-        ok[ok] &= (t[ok] != rows[ok]) & (owner[t[ok]] != owner[rows[ok]])
-        rows, t, d, flat = rows[ok], t[ok], d[ok], flat[ok]
-        key = rows * n_img + owner[t]
-        del rows, ok
-        order = np.argsort(key, kind="stable")
-        key, t, d, flat = key[order], t[order], d[order], flat[order]
-        del order
-        if len(key) == 0:
-            continue
-        head = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
-        count = np.diff(np.r_[head, len(key)])
-        d1 = d[head]
-        d2 = np.where(count > 1, d[np.minimum(head + 1, len(d) - 1)], np.inf)
-        # 이미지 쌍별(Pairwise) 비율 검증(Lowe's ratio). 차근접이 없으면 통과 (예전과 같다)
-        ratio_ok = ~(d1 > d2 * 0.8)
-        gk, gb = key[head], t[head].astype(np.int32)
-        all_key.append(gk)
-        all_best.append(gb)
-        c_key.append(gk[ratio_ok])
-        c_best.append(gb[ratio_ok])
-        c_first.append(flat[head][ratio_ok])
-        if progress:
-            progress(stop / n, f"겹치는 쌍 찾는 중… {stop * 100 // n}%")
-    del index
-    if not all_key:
+    shortlist = _shortlist_pairs(usable, max(neighbors, max_pairs_per_image), progress, chunk)
+    if not shortlist:
         return {}
-    key_all = np.concatenate(all_key)          # 질의 특징점 순으로 이미 정렬돼 있다
-    best_all = np.concatenate(all_best)
-    del all_key, all_best
-    key = np.concatenate(c_key)
-    best = np.concatenate(c_best).astype(np.int64)
-    first = np.concatenate(c_first)
-    q = key // n_img
-    ti = (key % n_img).astype(np.int32)
 
-    # 2차: 양방향 일관성(Mutual Best Match) — 상대방(best)도 나(q)를 가장 가까운 것으로 보는지
-    rev = best * n_img + owner[q]
-    pos = np.searchsorted(key_all, rev)
-    pos_c = np.minimum(pos, len(key_all) - 1)
-    keep_mask = (pos < len(key_all)) & (key_all[pos_c] == rev) & (best_all[pos_c] == q)
+    descs = [np.ascontiguousarray(s.descriptors, np.float32) for s in usable]
+    trees = [cv2.flann_Index(d, dict(algorithm=1, trees=4)) for d in descs]
+    locks = [threading.Lock() for _ in usable]
+    img_ids = [s.image_id for s in usable]
 
-    # 예전처럼 질의 순, 한 질의 안에서는 상대 이미지를 처음 만난 순으로 표를 모은다
-    sel = np.flatnonzero(keep_mask)
-    sel = sel[np.argsort(first[sel], kind="stable")]
-    image_ids = np.array([s.image_id for s in usable])
-    votes: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
-    for qq, tt, oi in zip(q[sel].tolist(), best[sel].tolist(), ti[sel].tolist()):
-        a_gi, b_gi = int(image_ids[owner[qq]]), int(image_ids[oi])
-        a_li, b_li = int(local[qq]), int(local[tt])
-        if a_gi < b_gi:
-            votes[(a_gi, b_gi)].append((a_li, b_li))
-        else:
-            votes[(b_gi, a_gi)].append((b_li, a_li))
+    def _run(pair_ij):
+        i, j = pair_ij
+        m = _match_pair_flann(descs[i], trees[j], locks[j], descs[j], trees[i], locks[i])
+        return i, j, m
 
-    # 이미지당 표가 많은 쌍만 남긴다
-    keep: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    votes: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    n_workers = max(1, min(len(shortlist), os.cpu_count() or 4))
+    done = 0
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        futs = [pool.submit(_run, p) for p in shortlist]
+        for fut in as_completed(futs):
+            i, j, m = fut.result()
+            done += 1
+            if len(m) >= min_votes:
+                a_gi, b_gi = img_ids[i], img_ids[j]
+                if a_gi < b_gi:
+                    votes[(a_gi, b_gi)] = m
+                else:
+                    votes[(b_gi, a_gi)] = [(b_idx, a_idx) for a_idx, b_idx in m]
+            if progress:
+                progress(0.5 + 0.5 * done / len(shortlist), f"쌍 매칭 {done}/{len(shortlist)}")
+
+    if len(usable) <= 12:
+        return votes
+
     per_image: dict[int, list[tuple[int, tuple[int, int]]]] = defaultdict(list)
     for pair, m in votes.items():
-        if len(m) >= min_votes:
-            per_image[pair[0]].append((len(m), pair))
-            per_image[pair[1]].append((len(m), pair))
+        per_image[pair[0]].append((len(m), pair))
+        per_image[pair[1]].append((len(m), pair))
     allowed: set[tuple[int, int]] = set()
     for _, lst in per_image.items():
         lst.sort(reverse=True)
         for _, pair in lst[:max_pairs_per_image]:
             allowed.add(pair)
-    for pair in allowed:
-        keep[pair] = list(dict.fromkeys(votes[pair]))
-    return keep
+    return {pair: votes[pair] for pair in allowed}
 
 
 # ---------------------------------------------------------------- 기하 검증
 
 def verify_pair(fa: FeatureSet, fb: FeatureSet, matches: list[tuple[int, int]],
-                reproj_thresh: float = 3.0, min_inliers: int = 8,
+                reproj_thresh: float = 8.0, min_inliers: int = 8,
                 max_points: int = 40) -> list[ControlPoint]:
     """RANSAC 호모그래피로 매칭을 검증하고 제어점으로 만든다.
 
-    순수 회전으로 찍은 파노라마라면 두 장 사이 관계는 정확히 호모그래피다.
-    그래서 여기서 걸러지는 매칭은 시차나 오매칭으로 보면 된다.
+    렌즈 방사 왜곡이 있는 광각 사진은 평면 호모그래피에서 가장자리가 수 픽셀씩
+    휘므로, 임계값을 6px 로 넉넉히 두어야 번들 조정이 왜곡 계수를 풀 수 있는
+    모서리 제어점까지 살아남는다.
     """
     if len(matches) < min_inliers:
         return []
@@ -325,11 +346,11 @@ def verify_pair(fa: FeatureSet, fb: FeatureSet, matches: list[tuple[int, int]],
 
     H, mask = cv2.findHomography(pa, pb, cv2.USAC_MAGSAC, reproj_thresh,
                                  maxIters=8000, confidence=0.9995)
-    if H is None or mask is None:
+    if H is None or mask is None or abs(float(np.linalg.det(H))) < 1e-8:
         return []
     inl = mask.ravel().astype(bool)
     n_in, n_f = int(inl.sum()), len(matches)
-    if n_in < max(min_inliers, 12) or (n_in < 25 and n_in < 0.1 * n_f):
+    if n_in < max(min_inliers, 12) or (n_in < 20 and n_in < 0.08 * n_f):
         return []
 
     pa, pb = pa[inl], pb[inl]
@@ -368,68 +389,54 @@ def fine_tune_points(cps: list[ControlPoint],
                      scales: dict[int, float],
                      patch_radius: int = 16,
                      search_radius: int = 4) -> list[ControlPoint]:
-    """NCC 패치 매칭으로 제어점의 서브픽셀 정밀도를 올린다.
+    """NCC 패치 매칭으로 제어점의 서브픽셀 정밀도를 보정한다 (수동 미세조정/테스트용)."""
+    grays = {i: (cv2.cvtColor(im, cv2.COLOR_BGR2GRAY) if im.ndim == 3 else im)
+             for i, im in proxies.items()}
 
-    RANSAC 이 통과시킨 제어점의 좌표를 원본 프록시 패치에서 NCC(정규화
-    교차 상관)로 ±search_radius 범위를 탐색해 가장 잘 맞는 위치로 옮긴다.
-    번들 조정의 수렴이 빨라지고 잔차가 줄어든다.
-    """
-    import os
-    from concurrent.futures import ThreadPoolExecutor
-    
     def _tune_one(cp: ControlPoint) -> ControlPoint:
-        if cp.img_a not in proxies or cp.img_b not in proxies:
+        if cp.img_a not in grays or cp.img_b not in grays:
             return cp
-            
-        img_a = proxies[cp.img_a]
-        img_b = proxies[cp.img_b]
         sa = scales.get(cp.img_a, 1.0)
         sb = scales.get(cp.img_b, 1.0)
-        
+        if sa <= 0 or sb <= 0:
+            return cp
+
         xa_p, ya_p = cp.xa / sa, cp.ya / sa
         xb_p, yb_p = cp.xb / sb, cp.yb / sb
-        
-        dx, dy, score = _ncc_refine(img_a, img_b, xa_p, ya_p, xb_p, yb_p,
+
+        dx, dy, score = _ncc_refine(grays[cp.img_a], grays[cp.img_b],
+                                     xa_p, ya_p, xb_p, yb_p,
                                      patch_radius, search_radius)
-        if score > 0.5:
-            new_cp = ControlPoint(
+        if score > 0.7:
+            return ControlPoint(
                 cp.img_a, cp.img_b,
-                float((xb_p + dx) * sb), float((yb_p + dy) * sb),
                 cp.xa, cp.ya,
+                float((xb_p + dx) * sb), float((yb_p + dy) * sb),
                 cp.kind, cp.weight, cp.enabled, cp.error,
             )
-            new_cp.xa = cp.xa
-            new_cp.ya = cp.ya
-            new_cp.xb = float((xb_p + dx) * sb)
-            new_cp.yb = float((yb_p + dy) * sb)
-            return new_cp
         return cp
 
     with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
         refined = list(pool.map(_tune_one, cps))
-        
     return refined
 
 
 def _ncc_refine(img_a: np.ndarray, img_b: np.ndarray,
                 xa: float, ya: float, xb: float, yb: float,
                 patch_r: int, search_r: int) -> tuple[float, float, float]:
-    """img_a 의 (xa, ya) 주변 패치를 img_b 에서 NCC 탐색해 오프셋을 반환한다."""
+    """img_a 의 (xa, ya) 주변 패치를 img_b 에서 포물선 서브픽셀 NCC 탐색해 오프셋을 반환한다."""
     ha, wa = img_a.shape[:2]
     hb, wb = img_b.shape[:2]
 
-    # 그레이스케일
     ga = cv2.cvtColor(img_a, cv2.COLOR_BGR2GRAY) if img_a.ndim == 3 else img_a
     gb = cv2.cvtColor(img_b, cv2.COLOR_BGR2GRAY) if img_b.ndim == 3 else img_b
 
-    # A 에서 패치 추출
     ax, ay = int(round(xa)), int(round(ya))
     r = patch_r
     if ax - r < 0 or ay - r < 0 or ax + r >= wa or ay + r >= ha:
         return 0.0, 0.0, 0.0
     template = ga[ay - r:ay + r + 1, ax - r:ax + r + 1].astype(np.float32)
 
-    # B 에서 탐색 영역 추출
     bx, by = int(round(xb)), int(round(yb))
     s = search_r
     x0 = max(0, bx - r - s)
@@ -440,17 +447,93 @@ def _ncc_refine(img_a: np.ndarray, img_b: np.ndarray,
         return 0.0, 0.0, 0.0
     search_area = gb[y0:y1, x0:x1].astype(np.float32)
 
-    # NCC 매칭
     result = cv2.matchTemplate(search_area, template, cv2.TM_CCOEFF_NORMED)
     _, max_val, _, max_loc = cv2.minMaxLoc(result)
 
-    # 최고점의 서브픽셀 위치 계산
-    best_x = x0 + max_loc[0] + r
-    best_y = y0 + max_loc[1] + r
+    mx, my = float(max_loc[0]), float(max_loc[1])
+    rh, rw = result.shape[:2]
+    ix, iy = max_loc
+    if 0 < ix < rw - 1:
+        denom = result[iy, ix - 1] - 2.0 * result[iy, ix] + result[iy, ix + 1]
+        if denom < -1e-6:
+            mx += float(np.clip(0.5 * (result[iy, ix - 1] - result[iy, ix + 1]) / denom, -0.5, 0.5))
+    if 0 < iy < rh - 1:
+        denom = result[iy - 1, ix] - 2.0 * result[iy, ix] + result[iy + 1, ix]
+        if denom < -1e-6:
+            my += float(np.clip(0.5 * (result[iy - 1, ix] - result[iy + 1, ix]) / denom, -0.5, 0.5))
 
-    dx = best_x - bx
-    dy = best_y - by
-    return float(dx), float(dy), float(max_val)
+    # 템플릿 중심이 (ax, ay)로 반올림됐으므로 목표 중심에서의 분수 오차를 함께 보정한다.
+    best_x = x0 + mx + r + (xa - ax)
+    best_y = y0 + my + r + (ya - ay)
+    return float(best_x - xb), float(best_y - yb), float(max_val)
+
+
+def _bridge_disconnected(sets: list[FeatureSet], tested: set[tuple[int, int]],
+                         cps: list[ControlPoint]) -> tuple[list[ControlPoint], int]:
+    """끊어진 그룹이나 고립된 사진이 있으면 그룹 간 다리 쌍을 직접 매칭해 잇는다."""
+    usable = [s for s in sets if len(s.descriptors) >= 8]
+    if len(usable) < 2:
+        return [], 0
+    by_id = {s.image_id: s for s in usable}
+    adj: dict[int, set[int]] = {s.image_id: set() for s in usable}
+    for c in cps:
+        if c.img_a in adj and c.img_b in adj and c.img_a != c.img_b:
+            adj[c.img_a].add(c.img_b)
+            adj[c.img_b].add(c.img_a)
+
+    def components() -> list[list[int]]:
+        seen: set[int] = set()
+        comps: list[list[int]] = []
+        for i in adj:
+            if i in seen:
+                continue
+            st, comp = [i], []
+            seen.add(i)
+            while st:
+                cur = st.pop()
+                comp.append(cur)
+                for nb in adj[cur]:
+                    if nb not in seen:
+                        seen.add(nb)
+                        st.append(nb)
+            comps.append(comp)
+        comps.sort(key=len, reverse=True)
+        return comps
+
+    comps = components()
+    if len(comps) <= 1:
+        return [], 0
+
+    trees = {s.image_id: cv2.flann_Index(np.ascontiguousarray(s.descriptors, np.float32),
+                                         dict(algorithm=1, trees=4)) for s in usable}
+    locks = {s.image_id: threading.Lock() for s in usable}
+    extra: list[ControlPoint] = []
+    extra_pairs = 0
+    # 가장 큰 덩어리와 나머지 덩어리들 사이의 미시험 쌍을 직접 맞춰 본다.
+    comp_id: dict[int, int] = {}
+    for cid, comp in enumerate(comps):
+        for img in comp:
+            comp_id[img] = cid
+    candidates: list[tuple[int, int]] = []
+    ids_u = sorted(by_id)
+    for idx_a, a in enumerate(ids_u):
+        for b in ids_u[idx_a + 1:]:
+            if comp_id[a] != comp_id[b] and (a, b) not in tested:
+                candidates.append((a, b))
+
+    for a, b in candidates[:80]:
+        fa, fb = by_id[a], by_id[b]
+        m = _match_pair_flann(np.ascontiguousarray(fa.descriptors, np.float32),
+                              trees[b], locks[b],
+                              np.ascontiguousarray(fb.descriptors, np.float32),
+                              trees[a], locks[a], ratio=0.85)
+        found = verify_pair(fa, fb, m, reproj_thresh=8.0, min_inliers=8)
+        if found:
+            extra.extend(found)
+            extra_pairs += 1
+            adj[a].add(b)
+            adj[b].add(a)
+    return extra, extra_pairs
 
 
 # ---------------------------------------------------------------- 전체 파이프라인
@@ -461,8 +544,11 @@ def find_control_points(proxies: dict[int, np.ndarray], scales: dict[int, float]
 
     3단계 파이프라인:
       1. SIFT 검출 + 자기-모호 특징점 제거
-      2. FLANN 전역 매칭 + 양방향 일관성 검증
-      3. RANSAC 기하 검증 + NCC 서브픽셀 정밀 조정
+      2. 쌍별 FLANN 매칭 (Lowe 비율 검증 + 양방향 일관성)
+      3. 왜곡 허용 RANSAC 기하 검증 (+ 끊어진 그룹 다리 잇기)
+
+    RootSIFT 는 이미 3차원 DoG 극값 보간으로 서브픽셀 위치를 찾으므로, 회전·왜곡에
+    취약한 축 정렬 NCC 재탐색으로 좌표를 밀어내지 않고 SIFT 정밀도를 그대로 쓴다.
     """
     def note(stage, frac, msg):
         if progress:
@@ -471,12 +557,6 @@ def find_control_points(proxies: dict[int, np.ndarray], scales: dict[int, float]
     # 1단계: 특징점 검출 + 자기-모호 제거
     sets: list[FeatureSet] = []
     ids = sorted(proxies)
-    import os
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    
-    # SIFT 한 장은 내부에서 두 배로 키운 영상으로 층을 쌓아 화소당 약 250바이트를 쓴다
-    # (1600px 프록시 한 장에 약 400MB). 코어 수만큼 동시에 돌리면 메모리가 작은 PC 에서
-    # 엔진이 꺼지므로, 남은 메모리 안에 드는 만큼만 동시에 돌린다.
     largest = max((im.shape[0] * im.shape[1] for im in proxies.values()), default=1)
     n_detect_workers = sysmem.workers(largest * 250 / 1e6)
     with ThreadPoolExecutor(max_workers=n_detect_workers) as pool:
@@ -485,9 +565,9 @@ def find_control_points(proxies: dict[int, np.ndarray], scales: dict[int, float]
         for fut in as_completed(futures):
             sets.append(fut.result())
             completed += 1
-            note("detect", completed / len(ids), f"특징점 검출 {completed}/{len(ids)}장")
+            note("detect", completed / max(1, len(ids)), f"특징점 검출 {completed}/{len(ids)}장")
 
-    # 2단계: 후보 쌍 찾기 (양방향 일관성 적용)
+    # 2단계: 후보 쌍 찾기 (쌍별 비율 검증 + 양방향 일관성)
     note("match", 0.0, "겹치는 쌍 찾는 중…")
     pairs = candidate_pairs(sets, progress=lambda f, m: note("match", f, m))
     by_id = {s.image_id: s for s in sets}
@@ -504,22 +584,23 @@ def find_control_points(proxies: dict[int, np.ndarray], scales: dict[int, float]
         return pair, verify_pair(by_id[a], by_id[b], matches)
 
     verified_count = 0
-    with ThreadPoolExecutor(max_workers=n_workers) as pool:
-        futures = [pool.submit(_verify, (pair, matches))
-                   for pair, matches in sorted(pairs.items())]
-        for fut in as_completed(futures):
-            pair, found = fut.result()
-            if found:
-                cps.extend(found)
-                stats["pairs_kept"] += 1
-            verified_count += 1
-            note("verify", verified_count / max(1, len(pairs)),
-                 f"쌍 검증 {verified_count}/{len(pairs)} — 제어점 {len(cps)}개")
+    if pairs:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futures = [pool.submit(_verify, (pair, matches))
+                       for pair, matches in sorted(pairs.items())]
+            for fut in as_completed(futures):
+                pair, found = fut.result()
+                if found:
+                    cps.extend(found)
+                    stats["pairs_kept"] += 1
+                verified_count += 1
+                note("verify", verified_count / len(pairs),
+                     f"쌍 검증 {verified_count}/{len(pairs)} — 제어점 {len(cps)}개")
 
-    # 4단계: NCC 서브픽셀 정밀 조정
-    if cps:
-        note("refine", 0.0, "제어점 정밀 조정 중…")
-        cps = fine_tune_points(cps, proxies, scales)
-        note("refine", 1.0, f"정밀 조정 완료 — 제어점 {len(cps)}개")
+    # 끊어진 그룹이 남아 있으면 그룹 간 다리 쌍을 추가로 시험해 잇는다
+    extra_cps, extra_kept = _bridge_disconnected(sets, set(pairs), cps)
+    if extra_cps:
+        cps.extend(extra_cps)
+        stats["pairs_kept"] += extra_kept
 
     return cps, stats

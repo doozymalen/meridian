@@ -5,7 +5,7 @@ import AppKit
 /// 사이드바 재질(NSVisualEffectView .sidebar)을 쓰면 창 뒤 배경이 은은히 비치고
 /// 라이트·다크 전환도 시스템이 알아서 한다. 직접 색을 칠하면 그 둘 다 잃는다.
 @MainActor
-final class SidebarViewController: NSViewController {
+final class SidebarViewController: NSViewController, NSMenuDelegate {
 
     var onSelect: ((Int) -> Void)?
     var onToggleEnabled: ((Int, Bool) -> Void)?
@@ -18,6 +18,7 @@ final class SidebarViewController: NSViewController {
     private var images: [SourceImage] = []
     private var anchor: Int?
     private var cache: [Int: NSImage] = [:]
+    private var loadingIDs: Set<Int> = []
     private let emptyLabel = NSTextField(labelWithString: "사진 없음")
 
     override func loadView() {
@@ -70,10 +71,11 @@ final class SidebarViewController: NSViewController {
     }
 
     func update(images: [SourceImage], anchor: Int?) {
-        let changed = images.map(\.id) != self.images.map(\.id)
+        let newIDs = Set(images.map(\.id))
+        cache = cache.filter { newIDs.contains($0.key) }
+        loadingIDs = loadingIDs.intersection(newIDs)
         self.images = images
         self.anchor = anchor
-        if changed { cache.removeAll() }
         emptyLabel.isHidden = !images.isEmpty
         table.reloadData()
     }
@@ -86,12 +88,18 @@ final class SidebarViewController: NSViewController {
 
     private func contextMenu() -> NSMenu {
         let m = NSMenu()
+        m.delegate = self
         m.addItem(withTitle: "사용 안 함", action: #selector(toggleItem(_:)), keyEquivalent: "")
         m.addItem(withTitle: "기준 사진으로", action: #selector(anchorItem(_:)), keyEquivalent: "")
         m.addItem(.separator())
         m.addItem(withTitle: "프로젝트에서 제거", action: #selector(removeItem(_:)), keyEquivalent: "")
         m.items.forEach { $0.target = self }
         return m
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        let on = clickedImage?.enabled ?? true
+        menu.items.first?.title = on ? "사용 안 함" : "다시 사용"
     }
 
     private var clickedImage: SourceImage? {
@@ -132,11 +140,21 @@ extension SidebarViewController: NSTableViewDataSource, NSTableViewDelegate {
 
     private func thumbnail(for id: Int) -> NSImage? {
         if let c = cache[id] { return c }
-        guard let url = thumbnailURL?(id) else { return nil }
-        // 썸네일은 작아서 바로 읽어도 화면이 걸리지 않는다
-        guard let img = NSImage(contentsOf: url) else { return nil }
-        cache[id] = img
-        return img
+        guard let url = thumbnailURL?(id), !loadingIDs.contains(id) else { return nil }
+        loadingIDs.insert(id)
+        Task { [weak self] in
+            let data = try? await URLSession.shared.data(from: url).0
+            let img = data.flatMap(NSImage.init(data:))
+            await MainActor.run {
+                guard let self else { return }
+                self.loadingIDs.remove(id)
+                guard let img, let row = self.images.firstIndex(where: { $0.id == id }) else { return }
+                self.cache[id] = img
+                self.table.reloadData(forRowIndexes: IndexSet(integer: row),
+                                      columnIndexes: IndexSet(integer: 0))
+            }
+        }
+        return nil
     }
 }
 

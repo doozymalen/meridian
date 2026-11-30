@@ -18,7 +18,7 @@ import hashlib
 import json
 import threading
 import traceback
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 
 import cv2
 import numpy as np
@@ -33,11 +33,37 @@ _WRAP_PAD = 4          # 감기는 원판의 좌우에 덧대는 폭
 
 # 합성 결과를 바꾸지 않는 설정 — 이것만 바뀌었으면 원판을 다시 만들 필요가 없다
 _LAYOUT_ONLY = {"projection", "out_width", "scale_percent", "max_dim",
-                "format", "quality", "gpano", "interpolation"}
+                "hfov", "vfov", "format", "quality", "gpano", "interpolation"}
 
 _lock = threading.Lock()
 _master: dict = {"key": None, "img": None, "layout": None}
-_building: dict = {"key": None}
+_state: dict = {"running": False, "wanted": None, "pending": None}
+
+
+def invalidate() -> None:
+    """프로젝트가 바뀌거나 재정렬될 때 원판 캐시를 비운다."""
+    with _lock:
+        _master.update(key=None, img=None, layout=None)
+        _state["wanted"] = None
+        _state["pending"] = None
+
+
+def _snapshot(p):
+    """백그라운드 원판 빌드가 실시간 UI 변경과 부딪히지 않도록 읽기 전용 사본을 만든다."""
+    from .project import Project
+    return Project(
+        name=p.name,
+        images={i: replace(im) for i, im in p.images.items()},
+        params={i: replace(q) for i, q in p.params.items()},
+        lenses={i: replace(l) for i, l in p.lenses.items()},
+        settings=replace(p.settings),
+        anchor=p.anchor,
+        exposure_ev=dict(p.exposure_ev),
+        vignetting={i: replace(v) for i, v in p.vignetting.items()},
+        photo_exposure=dict(p.photo_exposure),
+        photo_flare=dict(p.photo_flare),
+        optimized=p.optimized,
+    )
 
 
 def _plain(o):
@@ -80,26 +106,34 @@ def _build(p, cache_dir) -> tuple[np.ndarray, PanoLayout]:
 
 
 def prepare(p, cache_dir) -> dict:
-    """원판이 최신이면 바로 알리고, 아니면 뒤에서 만들기 시작한다."""
+    """원판이 최신이면 바로 알리고, 아니면 직렬화된 단일 워커로 뒤에서 만든다."""
     key = master_key(p)
+    snap = _snapshot(p)
     with _lock:
         if _master["key"] == key and _master["img"] is not None:
             return {"ready": True}
-        if _building["key"] == key:
+        _state["wanted"] = key
+        _state["pending"] = (key, snap, cache_dir)
+        if _state["running"]:
             return {"ready": False, "building": True}
-        _building["key"] = key
+        _state["running"] = True
 
     def work():
-        try:
-            img, lay = _build(p, cache_dir)
+        while True:
             with _lock:
-                _master.update(key=key, img=img, layout=lay)
-        except Exception:
-            traceback.print_exc()
-        finally:
-            with _lock:
-                if _building["key"] == key:
-                    _building["key"] = None
+                job = _state["pending"]
+                _state["pending"] = None
+                if job is None:
+                    _state["running"] = False
+                    return
+            jkey, jsnap, jcache = job
+            try:
+                img, lay = _build(jsnap, jcache)
+                with _lock:
+                    if _state["wanted"] == jkey:
+                        _master.update(key=jkey, img=img, layout=lay)
+            except Exception:
+                traceback.print_exc()
 
     sysmem.start_heavy_thread(work)
     return {"ready": False, "building": True}
@@ -107,9 +141,11 @@ def prepare(p, cache_dir) -> dict:
 
 def deg_per_px(lay: PanoLayout) -> float:
     """캔버스 가운데에서 화소 하나가 몇 도인지. 끈 거리를 각도로 바꾸는 데 쓴다."""
+    if lay.hfov <= 0:
+        return 0.2
     if lay.projection == "rectilinear":
-        half = min(np.radians(lay.hfov) / 2.0, np.radians(70.0))
-        f = lay.full_w / (2.0 * np.tan(half))
+        half = min(np.radians(lay.hfov) / 2.0, np.radians(89.0))
+        f = lay.full_w / max(2.0 * np.tan(half), 1e-6)
         return float(np.degrees(1.0 / max(f, 1e-6)))
     return float(lay.hfov / max(1, lay.full_w))
 

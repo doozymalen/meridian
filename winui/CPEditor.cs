@@ -36,6 +36,7 @@ public sealed class CPEditor : UserControl
         public Point Point;        // 원본 픽셀 좌표
         public double Error;
         public bool Enabled;
+        public bool IsB;           // 서버 제어점의 xb/yb 쪽인지
     }
 
     /// <summary>한쪽 칸.</summary>
@@ -113,13 +114,13 @@ public sealed class CPEditor : UserControl
     private Point? _pendingLeft;
     private int? _selected;
     private bool _busy, _aligned;
-    private int _loadGen;
+    private int _loadGen, _stripGen;
 
     // 끌기
     private enum DragKind { None, Pan, Move }
     private DragKind _drag;
     private Side _dragSide;
-    private Point _dragMouse, _dragOffset;
+    private Point _dragMouse, _dragOffset, _dragMarkerStart;
     private Marker? _dragMarker;
     private bool _dragMoved;
 
@@ -211,6 +212,8 @@ public sealed class CPEditor : UserControl
         p.Surface.PointerPressed += (s, e) => OnPressed(side, e);
         p.Surface.PointerMoved += (s, e) => OnMoved(side, e);
         p.Surface.PointerReleased += (s, e) => OnReleased(side, e);
+        p.Surface.PointerCanceled += (s, e) => CancelDrag(side, e);
+        p.Surface.PointerCaptureLost += (s, e) => CancelDrag(side, e);
         p.Surface.PointerExited += (s, e) => { if (_drag == DragKind.None) _loupe.Visibility = Visibility.Collapsed; };
         p.Surface.PointerWheelChanged += (s, e) => OnWheel(side, e);
         return p.Surface;
@@ -287,15 +290,19 @@ public sealed class CPEditor : UserControl
     private async Task SyncStripsAsync(bool rebuild)
     {
         if (Engine is null) return;
-        foreach (var (pane, side) in new[] { (_left, Side.Left), (_right, Side.Right) })
+        int gen = ++_stripGen;
+        if (rebuild || _left.Strip.Children.Count != _images.Count || _right.Strip.Children.Count != _images.Count)
         {
-            if (rebuild || pane.Strip.Children.Count != _images.Count)
+            var preloaded = new Dictionary<int, BitmapImage?>();
+            foreach (var im in _images) preloaded[im.Id] = await ThumbAsync(im.Id);
+            if (gen != _stripGen) return;
+            foreach (var (pane, side) in new[] { (_left, Side.Left), (_right, Side.Right) })
             {
                 pane.Strip.Children.Clear();
                 foreach (var im in _images)
                 {
                     var cell = new Grid { Width = 60, Height = 60 };
-                    var img = new Image { Stretch = Stretch.UniformToFill, Source = await ThumbAsync(im.Id) };
+                    var img = new Image { Stretch = Stretch.UniformToFill, Source = preloaded.GetValueOrDefault(im.Id) };
                     cell.Children.Add(img);
                     cell.Children.Add(new Border
                     {
@@ -308,10 +315,17 @@ public sealed class CPEditor : UserControl
                     var btn = new Button { Padding = new Thickness(0), Content = cell, Tag = im.Id, CornerRadius = new CornerRadius(5) };
                     ToolTipService.SetToolTip(btn, $"{im.Id + 1}. {im.Name}");
                     var s = side;
-                    btn.Click += async (o, _) => await PickAsync(s, (int)((Button)o).Tag);
+                    btn.Click += async (o, _) =>
+                    {
+                        try { await PickAsync(s, (int)((Button)o).Tag); }
+                        catch (Exception ex) { _hint.Text = ex.Message; }
+                    };
                     pane.Strip.Children.Add(btn);
                 }
             }
+        }
+        foreach (var (pane, side) in new[] { (_left, Side.Left), (_right, Side.Right) })
+        {
             int? pick = side == Side.Left ? _pairA : _pairB;
             foreach (var child in pane.Strip.Children.OfType<Button>())
             {
@@ -350,9 +364,13 @@ public sealed class CPEditor : UserControl
 
     private async void SwapPair()
     {
-        (_pairA, _pairB) = (_pairB, _pairA);
-        await SyncStripsAsync(false);
-        await LoadPairAsync();
+        try
+        {
+            (_pairA, _pairB) = (_pairB, _pairA);
+            await SyncStripsAsync(false);
+            await LoadPairAsync();
+        }
+        catch (Exception ex) { _hint.Text = ex.Message; }
     }
 
     private EditorImage? ImageWith(int? id) => _images.FirstOrDefault(i => i.Id == id);
@@ -409,12 +427,14 @@ public sealed class CPEditor : UserControl
     private async Task ReloadPointsAsync()
     {
         if (Engine is null || _pairA is not int a || _pairB is not int b) return;
+        int gen = _loadGen;
         try
         {
-            var r = await Engine.GetAsync($"/api/control-points?pair={a},{b}");
+            var r = await Engine.GetAsync($"/api/control-points?pair={a},{b}&include_lines=1");
+            if (gen != _loadGen || _pairA != a || _pairB != b) return;
             _points = (r?["points"] as JsonArray)?.Where(n => n is not null).Select(n => n!).ToList() ?? new();
             if (_selected is int sel && !_points.Any(n => Int(n, "index") == sel)) _selected = null;
-            ApplyMarkers();
+            if (_drag != DragKind.Move) ApplyMarkers();
         }
         catch (Exception ex) { _hint.Text = ex.Message; }
     }
@@ -425,20 +445,39 @@ public sealed class CPEditor : UserControl
     private void ApplyMarkers()
     {
         int a = _pairA ?? -1;
+        int b = _pairB ?? -1;
+        var leftMarkers = new List<Marker>();
+        var rightMarkers = new List<Marker>();
+        for (int n = 0; n < _points.Count; n++)
+        {
+            var c = _points[n];
+            int idx = Int(c, "index"), num = n + 1;
+            int ia = Int(c, "img_a"), ib = Int(c, "img_b");
+            double err = Num(c, "error");
+            bool en = c["enabled"]?.GetValue<bool>() != false;
+            var pa = new Point(Num(c, "xa"), Num(c, "ya"));
+            var pb = new Point(Num(c, "xb"), Num(c, "yb"));
+            if (ia == ib)
+            {
+                var dst = ia == a ? leftMarkers : (ia == b ? rightMarkers : null);
+                dst?.Add(new Marker { Index = idx, Number = num, Error = err, Enabled = en, Point = pa, IsB = false });
+                dst?.Add(new Marker { Index = idx, Number = num, Error = err, Enabled = en, Point = pb, IsB = true });
+            }
+            else if (ia == a && ib == b)
+            {
+                leftMarkers.Add(new Marker { Index = idx, Number = num, Error = err, Enabled = en, Point = pa, IsB = false });
+                rightMarkers.Add(new Marker { Index = idx, Number = num, Error = err, Enabled = en, Point = pb, IsB = true });
+            }
+            else if (ia == b && ib == a)
+            {
+                leftMarkers.Add(new Marker { Index = idx, Number = num, Error = err, Enabled = en, Point = pb, IsB = true });
+                rightMarkers.Add(new Marker { Index = idx, Number = num, Error = err, Enabled = en, Point = pa, IsB = false });
+            }
+        }
         // 화면에 보이는 번호는 이 쌍 안에서의 순번이다. 양쪽이 같은 번호·같은
         // 색을 쓰므로 어느 점과 어느 점이 짝인지 눈으로 바로 이어진다.
-        _left.Markers = _points.Select((c, n) => new Marker
-        {
-            Index = Int(c, "index"), Number = n + 1, Error = Num(c, "error"),
-            Enabled = c["enabled"]?.GetValue<bool>() != false,
-            Point = Int(c, "img_a") == a ? new Point(Num(c, "xa"), Num(c, "ya")) : new Point(Num(c, "xb"), Num(c, "yb")),
-        }).ToList();
-        _right.Markers = _points.Select((c, n) => new Marker
-        {
-            Index = Int(c, "index"), Number = n + 1, Error = Num(c, "error"),
-            Enabled = c["enabled"]?.GetValue<bool>() != false,
-            Point = Int(c, "img_a") == a ? new Point(Num(c, "xb"), Num(c, "yb")) : new Point(Num(c, "xa"), Num(c, "ya")),
-        }).ToList();
+        _left.Markers = leftMarkers;
+        _right.Markers = rightMarkers;
         RedrawAll();
         RefreshHint();
 
@@ -605,6 +644,7 @@ public sealed class CPEditor : UserControl
             _selected = hit.Index;
             _drag = DragKind.Move;
             _dragMarker = hit;
+            _dragMarkerStart = hit.Point;
             RedrawAll();
         }
         else
@@ -628,38 +668,65 @@ public sealed class CPEditor : UserControl
         }
         else if (_drag == DragKind.Move && side == _dragSide && _dragMarker is { } m)
         {
-            _dragMoved = true;
-            m.Point = p.ToSource(pos);
-            Redraw(p);
+            if (!_dragMoved)
+            {
+                if (Math.Abs(pos.X - _dragMouse.X) + Math.Abs(pos.Y - _dragMouse.Y) <= 3)
+                {
+                    ShowLoupe(side, pos);
+                    return;
+                }
+                _dragMoved = true;
+            }
+            double scale = p.Zoom * p.ProxyScale;
+            if (scale > 0)
+            {
+                double nx = Math.Clamp(_dragMarkerStart.X + (pos.X - _dragMouse.X) / scale, 0, p.Src.Width);
+                double ny = Math.Clamp(_dragMarkerStart.Y + (pos.Y - _dragMouse.Y) / scale, 0, p.Src.Height);
+                m.Point = new Point(nx, ny);
+                Redraw(p);
+            }
         }
         ShowLoupe(side, pos);
     }
 
-    private async void OnReleased(Side side, PointerRoutedEventArgs e)
+    private void CancelDrag(Side side, PointerRoutedEventArgs e)
     {
-        var p = PaneOf(side);
-        var pos = e.GetCurrentPoint(p.Surface).Position;
-        p.Surface.ReleasePointerCapture(e.Pointer);
-        var kind = _drag;
-        var marker = _dragMarker;
+        if (_drag == DragKind.None || _dragSide != side) return;
+        try { PaneOf(side).Surface.ReleasePointerCapture(e.Pointer); } catch { }
         _drag = DragKind.None;
         _dragMarker = null;
-        if (side != _dragSide) return;
+        _dragMoved = false;
+    }
 
-        if (kind == DragKind.Pan && !_dragMoved)
+    private async void OnReleased(Side side, PointerRoutedEventArgs e)
+    {
+        try
         {
-            var src = p.ToSource(pos);
-            if (src.X >= 0 && src.Y >= 0 && src.X < p.Src.Width && src.Y < p.Src.Height)
+            var p = PaneOf(side);
+            var pos = e.GetCurrentPoint(p.Surface).Position;
+            try { p.Surface.ReleasePointerCapture(e.Pointer); } catch { }
+            var kind = _drag;
+            var marker = _dragMarker;
+            _drag = DragKind.None;
+            _dragMarker = null;
+            if (side != _dragSide) return;
+
+            if (kind == DragKind.Pan && !_dragMoved)
             {
-                bool alt = e.KeyModifiers.HasFlag(Windows.System.VirtualKeyModifiers.Menu);
-                if (side == Side.Left) await LeftClickedAsync(src, alt);
-                else await RightClickedAsync(src);
+                var src = p.ToSource(pos);
+                if (src.X >= 0 && src.Y >= 0 && src.X < p.Src.Width && src.Y < p.Src.Height)
+                {
+                    bool alt = e.KeyModifiers.HasFlag(Windows.System.VirtualKeyModifiers.Menu);
+                    if (side == Side.Left) await LeftClickedAsync(src, alt);
+                    else await RightClickedAsync(src);
+                }
+            }
+            else if (kind == DragKind.Move && _dragMoved && marker is not null)
+            {
+                await MovePointAsync(marker.Index, marker.IsB, marker.Point);
             }
         }
-        else if (kind == DragKind.Move && _dragMoved && marker is not null)
-        {
-            await MovePointAsync(marker.Index, side, marker.Point);
-        }
+        catch (Exception ex) { _hint.Text = ex.Message; }
     }
 
     private void OnWheel(Side side, PointerRoutedEventArgs e)
@@ -747,6 +814,7 @@ public sealed class CPEditor : UserControl
         {
             var r = await Engine!.PostAsync("/api/control-points/suggest",
                                             new { img_a = a, img_b = b, xa = pt.X, ya = pt.Y });
+            if (_pairA != a || _pairB != b) return;
             if (r is null) { _hint.Text = "짝을 찾지 못했습니다"; return; }
             double score = r["score"]?.GetValue<double>() ?? 0;
             var at = new Point(r["xb"]?.GetValue<double>() ?? 0, r["yb"]?.GetValue<double>() ?? 0);
@@ -780,15 +848,11 @@ public sealed class CPEditor : UserControl
         catch (Exception ex) { _hint.Text = ex.Message; }
     }
 
-    private async Task MovePointAsync(int index, Side side, Point pt)
+    private async Task MovePointAsync(int index, bool isB, Point pt)
     {
-        // 서버에 저장된 짝의 방향(img_a 가 어느 쪽인지)에 맞춰 보낸다
-        var cp = _points.FirstOrDefault(n => Int(n, "index") == index);
-        bool leftIsA = cp is null || Int(cp, "img_a") == _pairA;
-        bool writeA = (side == Side.Left) == leftIsA;
-        var body = writeA
-            ? new Dictionary<string, double> { ["xa"] = pt.X, ["ya"] = pt.Y }
-            : new Dictionary<string, double> { ["xb"] = pt.X, ["yb"] = pt.Y };
+        var body = isB
+            ? new Dictionary<string, double> { ["xb"] = pt.X, ["yb"] = pt.Y }
+            : new Dictionary<string, double> { ["xa"] = pt.X, ["ya"] = pt.Y };
         try
         {
             await Engine!.PatchAsync($"/api/control-points/{index}", body);

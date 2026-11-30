@@ -65,10 +65,11 @@ export class PanoView {
   }
 
   fit() {
-    if (!this.img) return;
+    if (!this.img || !this.cv.width || !this.cv.height) return;
     const r = this.wrap.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
     const pad = 18;
-    this.fitZoom = Math.min((r.width - pad) / this.cv.width, (r.height - pad) / this.cv.height);
+    this.fitZoom = Math.max(0.02, Math.min((r.width - pad) / this.cv.width, (r.height - pad) / this.cv.height));
     this.zoom = this.fitZoom;
     this.ox = (r.width - this.cv.width * this.zoom) / 2;
     this.oy = (r.height - this.cv.height * this.zoom) / 2;
@@ -198,28 +199,42 @@ export class CPPane {
     return -1;
   }
 
+  get isDraggingMarker() { return Boolean(this._draggingMarker); }
+
   _bind() {
     let drag = null, moved = false;
+
+    const cancelDrag = (e) => {
+      drag = null;
+      moved = false;
+      this._draggingMarker = false;
+      if (e?.pointerId != null) {
+        try { this.pane.releasePointerCapture(e.pointerId); } catch {}
+      }
+    };
 
     this.pane.addEventListener('pointerdown', e => {
       if (!this.img) return;
       const r = this.pane.getBoundingClientRect();
       const sx = e.clientX - r.left, sy = e.clientY - r.top;
       moved = false;
+      this._draggingMarker = false;
       if (e.button === 1 || e.shiftKey) {            // 휠클릭·시프트 = 이동
         drag = { x: e.clientX, y: e.clientY, ox: this.ox, oy: this.oy, pan: true };
       } else {
         const hit = this.hitTest(sx, sy);
-        if (hit >= 0) {
+        if (hit >= 0 && hit < this.points.length) {
           this.sel = hit;
-          this.opts.onSelect?.(this.points[hit]);
+          const pt = this.points[hit];
+          this.opts.onSelect?.(pt);
           this.draw();
-          drag = { pan: false, hit };
+          this._draggingMarker = true;
+          drag = { pan: false, hit, sx0: sx, sy0: sy, px0: pt.x, py0: pt.y };
         } else {
           drag = { x: e.clientX, y: e.clientY, ox: this.ox, oy: this.oy, pan: true, maybeClick: [sx, sy], alt: e.altKey };
         }
       }
-      this.pane.setPointerCapture(e.pointerId);
+      try { this.pane.setPointerCapture(e.pointerId); } catch {}
     });
 
     this.pane.addEventListener('pointermove', e => {
@@ -227,16 +242,28 @@ export class CPPane {
       const sx = e.clientX - r.left, sy = e.clientY - r.top;
       if (drag?.pan) {
         const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-        if (Math.hypot(dx, dy) > 3) moved = true;
+        if (Math.hypot(dx, dy) > 3) { moved = true; this._userAdjusted = true; }
         this.ox = drag.ox + dx;
         this.oy = drag.oy + dy;
         this.draw();
       } else if (drag && drag.hit >= 0) {
-        const [x, y] = this.toSource(sx, sy);
-        this.points[drag.hit].x = x;
-        this.points[drag.hit].y = y;
-        moved = true;
-        this.draw();
+        if (drag.hit >= this.points.length) { cancelDrag(e); return; }
+        if (!moved) {
+          if (Math.hypot(sx - drag.sx0, sy - drag.sy0) <= 3) {
+            this._loupe(sx, sy);
+            return;
+          }
+          moved = true;
+        }
+        const k = this.img && this.srcW ? (this.img.naturalWidth / this.srcW) : 1;
+        const scale = this.zoom * k;
+        if (scale > 0) {
+          const nx = Math.min(Math.max(0, drag.px0 + (sx - drag.sx0) / scale), this.srcW);
+          const ny = Math.min(Math.max(0, drag.py0 + (sy - drag.sy0) / scale), this.srcH);
+          this.points[drag.hit].x = nx;
+          this.points[drag.hit].y = ny;
+          this.draw();
+        }
         this._loupe(sx, sy);
       } else if (!drag) {
         const h = this.hitTest(sx, sy);
@@ -250,6 +277,8 @@ export class CPPane {
       if (this.hi !== -1) { this.hi = -1; this.draw(); }
     });
 
+    this.pane.addEventListener('pointercancel', cancelDrag);
+
     this.pane.addEventListener('pointerup', e => {
       const r = this.pane.getBoundingClientRect();
       const sx = e.clientX - r.left, sy = e.clientY - r.top;
@@ -258,11 +287,10 @@ export class CPPane {
         if (x >= 0 && y >= 0 && x < this.srcW && y < this.srcH) {
           this.opts.onClick?.(x, y, drag.alt);
         }
-      } else if (drag && drag.hit >= 0 && moved) {
+      } else if (drag && drag.hit >= 0 && moved && drag.hit < this.points.length) {
         this.opts.onDragEnd?.(this.points[drag.hit]);
       }
-      drag = null;
-      try { this.pane.releasePointerCapture(e.pointerId); } catch {}
+      cancelDrag(e);
     });
 
     this.pane.addEventListener('wheel', e => {
@@ -276,11 +304,18 @@ export class CPPane {
       this.ox = mx - (mx - this.ox) * s;
       this.oy = my - (my - this.oy) * s;
       this.zoom = next;
+      this._userAdjusted = true;
       this.draw();
       this.opts.onZoom?.(this.zoom);
     }, { passive: false });
 
-    new ResizeObserver(() => this.img && this.fit()).observe(this.pane);
+    new ResizeObserver(() => {
+      if (!this.img) return;
+      const r = this.pane.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return;
+      if (!this._userAdjusted) this.fit();
+      else this.draw();
+    }).observe(this.pane);
   }
 
   // 커서 주변을 크게 보여주는 확대경 — 제어점을 정확히 찍는 데 꼭 필요하다

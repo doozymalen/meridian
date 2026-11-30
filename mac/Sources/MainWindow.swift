@@ -18,7 +18,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
 
     private var project = Project.empty
     private var previewResult: PreviewResult?
-    private var busy = false
+    private var jobBusy = false
+    private var previewBusy = false
     private var previewTask: Task<Void, Never>?
 
     /// 설정이 바뀌었지만 아직 미리보기에 반영하지 않은 상태.
@@ -180,13 +181,14 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         }
         window?.center()
         Task {
+            jobBusy = true
             beginSheet(title: "엔진 시작 중", message: "잠시만 기다려 주세요…")
             do {
                 try await engine.start()
-                endSheet()
+                endSheet(); jobBusy = false
                 await refresh()
             } catch {
-                endSheet()
+                endSheet(); jobBusy = false
                 report(error)
             }
         }
@@ -228,7 +230,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         } else {
             modeControl.selectedSegment = 1
         }
-        FileHandle.standardError.write(out.data(using: .utf8)!)
+        FileHandle.standardError.write(Data(out.utf8))
     }
 
     // MARK: - 상태 갱신
@@ -307,6 +309,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         ["out_width", "scale_percent", "format", "quality", "gpano", "interpolation"]
 
     private func apply(setting key: String, value: Any) {
+        if key == "projection" {
+            intendedOrientation = nil
+            orientationGen += 1
+        }
         Task {
             do {
                 let _: Settings = try await engine.patch("/api/settings", [key: value])
@@ -386,6 +392,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     }
 
     @objc func straighten(_ sender: Any?) {
+        _ = endLive()
+        intendedOrientation = nil
+        orientationGen += 1
         Task {
             do {
                 _ = try await engine.postRaw("/api/straighten")
@@ -399,6 +408,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     }
 
     @objc private func modeChanged(_ sender: NSSegmentedControl) {
+        if sender.selectedSegment == 1 && project.images.count < 2 {
+            sender.selectedSegment = 0
+            report(message: "사진이 두 장 이상 있어야 제어점을 볼 수 있습니다")
+            return
+        }
         content.show(sender.selectedSegment == 0 ? .preview : .controlPoints)
     }
 
@@ -430,28 +444,38 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     private func runJob(title: String, path: String, body: Any,
                         cancellable: Bool = false,
                         done: @escaping ([String: Any]) -> Void) {
-        guard !busy else { return }
-        busy = true
+        guard !jobBusy else { return }
+        jobBusy = true
+        cancelPreviewJob()
         beginSheet(title: title, message: "…", cancellable: cancellable)
+        var activeJobID: String?
+        var cancelRequested = false
+        sheet?.onCancel = { [weak self] in
+            cancelRequested = true
+            if let jid = activeJobID {
+                Task { await self?.engine.cancel(job: jid) }
+            }
+        }
         Task {
             do {
                 let result = try await engine.run(path, body, onStart: { jid in
-                    self.sheet?.onCancel = {
+                    activeJobID = jid
+                    if cancelRequested {
                         Task { await self.engine.cancel(job: jid) }
                     }
                 }) { frac, msg in
                     self.sheet?.update(progress: frac, message: msg)
                 }
-                endSheet(); busy = false
+                endSheet(); jobBusy = false
                 await refresh()
                 done(result)
             } catch Engine.EngineError.cancelled {
                 // 사용자가 스스로 끊은 것이니 오류 창을 띄우지 않는다
-                endSheet(); busy = false
+                endSheet(); jobBusy = false
                 await refresh()
                 setStatus("내보내기를 취소했습니다")
             } catch {
-                endSheet(); busy = false
+                endSheet(); jobBusy = false
                 report(error)
             }
         }
@@ -470,15 +494,15 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
 
     private func renderPreview(center: (Double, Double, Double)? = nil,
                                centerPitch: Double? = nil) async {
-        guard !project.images.isEmpty, project.optimized, !busy else { return }
-        busy = true
+        guard !project.images.isEmpty, project.optimized, !jobBusy, !previewBusy else { return }
+        previewBusy = true
         // 29장짜리 미리보기는 십수 초가 걸린다. 그동안 제목 줄만 바뀌고 가운데는
         // 정렬 안내 화면 그대로면, 정렬이 실패한 것으로 보인다. 진행 상황을
         // 화면 한가운데에 내놓는다.
         setStatus("미리보기 만드는 중…")
         preview.beginRender()
         let gen = orientationGen
-        defer { busy = false; previewJobID = nil; updateStatus() }
+        defer { previewBusy = false; previewJobID = nil; updateStatus() }
         var body: [String: Any] = ["max_dim": 1700]
         if let c = center {
             body["center_yaw"] = c.0; body["center_pitch"] = c.1; body["center_roll"] = c.2
@@ -495,19 +519,26 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
                 self.setStatus(msg.isEmpty ? "미리보기 만드는 중…"
                                            : "\(msg)  \(Int(frac * 100))%")
             }
-            guard let r = PreviewResult(result) else { return }
-            previewResult = r
+            guard let r = PreviewResult(result) else {
+                if previewResult == nil { preview.apply(.needsAlign(count: project.images.count)) }
+                else { preview.apply(.panorama) }
+                return
+            }
             // 그사이 방향이 또 바뀌었거나 끄는 중이면 이 그림은 이미 옛것이다.
             // 올리면 새 방향으로 가 있던 화면이 잠깐 뒤로 튄다.
             let stale = gen != orientationGen || liveActive
-            if !stale { pendingChanges = false }
-            let url = engine.url(r.url)
-            if !stale, let data = try? Data(contentsOf: url), let img = NSImage(data: data) {
-                preview.show(image: img,
-                             status: "출력 \(r.fullSize.0)×\(r.fullSize.1) · "
-                                   + String(format: "%.1f MP", r.megapixels))
-                lastPreviewStatus = "출력 \(r.fullSize.0)×\(r.fullSize.1) · "
-                                  + String(format: "%.1f MP", r.megapixels)
+            if !stale {
+                previewResult = r
+                pendingChanges = false
+                if let data = try? await engine.getData(r.url), let img = NSImage(data: data) {
+                    preview.show(image: img,
+                                 status: "출력 \(r.fullSize.0)×\(r.fullSize.1) · "
+                                       + String(format: "%.1f MP", r.megapixels))
+                    lastPreviewStatus = "출력 \(r.fullSize.0)×\(r.fullSize.1) · "
+                                      + String(format: "%.1f MP", r.megapixels)
+                } else {
+                    preview.apply(.panorama)
+                }
             }
             // 방향을 바꿨으면 서버 쪽 배치가 달라졌다. 최신 상태를 다시 읽지
             // 않으면 속성 패널이 옛 값으로 되돌아가, 적용이 안 된 것처럼 보인다.
@@ -517,9 +548,13 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             Task { _ = try? await engine.postRaw("/api/live/prepare") }
         } catch Engine.EngineError.cancelled {
             // 더 새로운 방향이 오고 있어서 스스로 끊은 것 — 알릴 일이 아니다
+            if previewResult == nil { preview.apply(.needsAlign(count: project.images.count)) }
+            else { preview.apply(.panorama) }
         } catch {
             if previewResult == nil {
                 preview.apply(.needsAlign(count: project.images.count))
+            } else {
+                preview.apply(.panorama)
             }
             report(error)
         }
@@ -539,7 +574,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         Task {
             while let q = queuedOrientation {
                 queuedOrientation = nil
-                while busy { try? await Task.sleep(nanoseconds: 120_000_000) }
+                while previewBusy || jobBusy { try? await Task.sleep(nanoseconds: 120_000_000) }
                 await renderPreview(center: q)
             }
             orientationRunning = false
@@ -596,7 +631,9 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     }
 
     private func wrap180(_ a: Double) -> Double {
-        (a + 540).truncatingRemainder(dividingBy: 360) - 180
+        var x = (a + 180).truncatingRemainder(dividingBy: 360)
+        if x < 0 { x += 360 }
+        return x - 180
     }
 
     private func beginLive() {
@@ -741,6 +778,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     private func beginSheet(title: String, message: String,
                            cancellable: Bool = false) {
         guard let window else { return }
+        if sheet != nil || window.attachedSheet != nil { endSheet() }
         let s = ProgressSheet(title: title, message: message, cancellable: cancellable)
         sheet = s
         window.beginSheet(s.window)
@@ -762,7 +800,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
         a.messageText = "문제가 생겼습니다"
         a.informativeText = message
         a.addButton(withTitle: "확인")
-        a.beginSheetModal(for: window)
+        if window.attachedSheet == nil {
+            a.beginSheetModal(for: window)
+        } else {
+            a.runModal()
+        }
     }
 
     // MARK: - 툴바

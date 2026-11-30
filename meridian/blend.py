@@ -50,11 +50,12 @@ def solve_gains(patches: list[Patch], per_channel: bool = True,
     if n < 2:
         return gains
 
-    # 속도를 위해 축소본으로 통계만 낸다
+    # 속도를 위해 모든 패치를 동일한 비율로 축소해 겹침 좌표를 정확히 맞춘다
+    max_patch_side = max((max(p.mask.shape[:2]) for p in patches), default=1)
+    s = min(1.0, max_side / max(1, max_patch_side))
     small: list[tuple[np.ndarray, np.ndarray, tuple[int, int], float]] = []
     for p in patches:
         h, w = p.mask.shape[:2]
-        s = min(1.0, max_side / max(1, max(w, h)))
         if s < 1.0:
             img = cv2.resize(p.image, (max(1, round(w * s)), max(1, round(h * s))),
                              interpolation=cv2.INTER_AREA)
@@ -279,15 +280,19 @@ def match_low_frequency(patches: list[Patch], canvas: tuple[int, int, int, int],
 
 def apply_field(img: np.ndarray, corner: tuple[int, int],
                 field: tuple[np.ndarray, tuple[int, int], float],
-                canvas_origin: tuple[int, int]) -> np.ndarray:
+                canvas_origin: tuple[int, int],
+                coord_scale: float = 1.0) -> np.ndarray:
     """미리 구해 둔 저주파 보정 필드를 이 조각에 입힌다 (타일 렌더용)."""
     arr, (fx, fy), scale = field
+    eff = scale * coord_scale
+    if eff <= 1e-9 or arr.size == 0:
+        return img
     h, w = img.shape[:2]
-    # 이 조각이 필드 좌표계에서 차지하는 위치
-    gx = (corner[0] - canvas_origin[0]) * scale - fx
-    gy = (corner[1] - canvas_origin[1]) * scale - fy
-    M = np.array([[1.0 / scale, 0.0, -gx / scale],
-                  [0.0, 1.0 / scale, -gy / scale]], np.float32)
+    # 이 조각(원본 좌표)이 가이드 좌표계를 거쳐 필드 좌표계에서 차지하는 위치
+    gx = (corner[0] * coord_scale - canvas_origin[0]) * scale - fx
+    gy = (corner[1] * coord_scale - canvas_origin[1]) * scale - fy
+    M = np.array([[1.0 / eff, 0.0, -gx / eff],
+                  [0.0, 1.0 / eff, -gy / eff]], np.float32)
     up = cv2.warpAffine(arr, M, (w, h), flags=cv2.INTER_LINEAR,
                         borderMode=cv2.BORDER_REPLICATE)
     return np.clip(img.astype(np.float32) * up, 0, 255).astype(np.uint8)
@@ -447,23 +452,25 @@ def _extrapolate_edges(img: np.ndarray, mask: np.ndarray) -> np.ndarray:
     마스크 바깥쪽의 검은 허공을 가장자리 색상으로 부드럽게 채워 넣는다."""
     if mask.all():
         return img
-    
-    # 속도를 위해 아주 작게 줄여서 인페인팅한 뒤 다시 키운다
+
+    # 속도를 위해 축소해 인페인팅한 뒤 다시 키운다. 얇은 조각도 살아남도록 AREA 를 쓴다.
     scale = 0.1
     h, w = img.shape[:2]
     sh, sw = max(2, int(h * scale)), max(2, int(w * scale))
-    
+
     small_img = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
-    small_mask = cv2.resize(mask, (sw, sh), interpolation=cv2.INTER_NEAREST)
-    
-    inpaint_mask = (small_mask == 0).astype(np.uint8) * 255
+    small_mask = cv2.resize(mask, (sw, sh), interpolation=cv2.INTER_AREA) > 0
+    if not small_mask.any():
+        return img
+
+    inpaint_mask = (~small_mask).astype(np.uint8) * 255
     if not inpaint_mask.any():
         return img
-        
-    small_img[small_mask == 0] = 0
+
+    small_img[~small_mask] = 0
     inpainted = cv2.inpaint(small_img, inpaint_mask, 3, cv2.INPAINT_TELEA)
     inpainted_full = cv2.resize(inpainted, (w, h), interpolation=cv2.INTER_LINEAR)
-    
+
     out = img.copy()
     out[mask == 0] = inpainted_full[mask == 0]
     return out
@@ -475,8 +482,8 @@ def blend(patches: list[Patch], canvas: tuple[int, int, int, int],
     """패치들을 하나의 캔버스로 합친다. (BGR uint8, 마스크) 를 돌려준다."""
     x0, y0, cw, ch = canvas
     usable = [p for p in patches if p.mask.size and p.mask.any()]
-    if not usable:
-        return np.zeros((ch, cw, 3), np.uint8), np.zeros((ch, cw), np.uint8)
+    if not usable or cw < 1 or ch < 1:
+        return np.zeros((max(1, ch), max(1, cw), 3), np.uint8), np.zeros((max(1, ch), max(1, cw)), np.uint8)
 
     if mode == "none" or len(usable) == 1:
         out = np.zeros((ch, cw, 3), np.uint8)
@@ -485,23 +492,32 @@ def blend(patches: list[Patch], canvas: tuple[int, int, int, int],
             _paste(out, acc, p, x0, y0)
         return out, acc
 
-    if mode == "feather":
-        blender = cv2.detail_FeatherBlender()
-        blender.setSharpness(feather_sharpness)
-    else:
-        blender = cv2.detail_MultiBandBlender()
-        # 대역 수가 너무 많으면 느리고, 적으면 이음선이 비친다
-        auto = int(np.clip(np.log2(max(cw, ch)) - 4, 1, 7))
-        blender.setNumBands(num_bands if num_bands > 0 else auto)
+    try:
+        if mode == "feather":
+            blender = cv2.detail_FeatherBlender()
+            blender.setSharpness(feather_sharpness)
+        else:
+            blender = cv2.detail_MultiBandBlender()
+            # 대역 수가 너무 많으면 느리고, 작은 타일에서는 피라미드 크기가 모자란다
+            auto = int(np.clip(np.log2(max(cw, ch)) - 4, 1, 7))
+            max_bands = max(1, int(np.log2(max(2, min(cw, ch)))) - 1)
+            want = num_bands if num_bands > 0 else auto
+            blender.setNumBands(min(want, max_bands))
 
-    blender.prepare((x0, y0, cw, ch))
-    for p in usable:
-        feed_img = _extrapolate_edges(p.image, p.mask) if mode == "multiband" else p.image
-        blender.feed(feed_img.astype(np.int16), p.mask, p.corner)
-        
-    result, result_mask = blender.blend(None, None)
-    result = np.clip(np.asarray(result), 0, 255).astype(np.uint8)
-    return result, np.asarray(result_mask)
+        blender.prepare((x0, y0, cw, ch))
+        for p in usable:
+            feed_img = _extrapolate_edges(p.image, p.mask) if mode == "multiband" else p.image
+            blender.feed(feed_img.astype(np.int16), p.mask, p.corner)
+
+        result, result_mask = blender.blend(None, None)
+        result = np.clip(np.asarray(result), 0, 255).astype(np.uint8)
+        return result, np.asarray(result_mask)
+    except cv2.error:
+        out = np.zeros((ch, cw, 3), np.uint8)
+        acc = np.zeros((ch, cw), np.uint8)
+        for p in usable:
+            _paste(out, acc, p, x0, y0)
+        return out, acc
 
 
 def _paste(dst: np.ndarray, acc: np.ndarray, p: Patch, x0: int, y0: int) -> None:

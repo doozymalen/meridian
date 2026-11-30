@@ -146,6 +146,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 메뉴에서도 내보내기를 부를 수 있게 응답 체인으로 넘긴다.
     @objc private func exportProxy() {
-        NSApp.sendAction(Selector(("exportFromMenu")), to: nil, from: nil)
+        NSApp.sendAction(#selector(MainWindowController.exportFromMenu(_:)), to: nil, from: nil)
     }
 }

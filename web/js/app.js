@@ -102,6 +102,10 @@ function paintStatus() {
   }
 }
 
+const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+}[m]));
+
 function paintStrip() {
   const p = S.project;
   const ids = Object.keys(p.images).map(Number).sort((a, b) => a - b);
@@ -121,7 +125,7 @@ function paintStrip() {
         ${p.anchor === id ? '<span class="badge badge--anchor">기준</span>' : ''}
         ${im.is_raw ? '<span class="badge badge--raw">RAW</span>' : ''}
       </div>
-      <div class="thumb__name" title="${im.name}">${im.name}</div>`;
+      <div class="thumb__name" title="${esc(im.name)}">${esc(im.name)}</div>`;
     el.onclick = () => { S.selected = id; paintStrip(); paintPanel(); };
     el.oncontextmenu = e => { e.preventDefault(); imageMenu(id); };
     strip.append(el);
@@ -206,8 +210,8 @@ function paintPanel() {
     card.className = 'lens-card';
     card.innerHTML = `
       <div class="lens-card__head"><span>렌즈 ${Number(lid) + 1}</span><span>사진 ${users}장</span></div>
-      <div class="lens-card__name" title="${lensName}">${lensName}</div>
-      ${focal ? `<div class="meta__row"><span>초점거리</span><span>${focal}${focal35}</span></div>` : ''}
+      <div class="lens-card__name" title="${esc(lensName)}">${esc(lensName)}</div>
+      ${focal ? `<div class="meta__row"><span>초점거리</span><span>${esc(focal)}${esc(focal35)}</span></div>` : ''}
       ${hint ? `<div class="meta__row"><span>EXIF 화각</span><span>${hint.fov_hint.toFixed(1)}°</span></div>` : ''}
       <div class="field">
         <label>화각<span>${l.fov.toFixed(2)}°</span></label>
@@ -237,9 +241,9 @@ function paintPanel() {
     const par = p.params[S.selected];
     const deg = r => (r * 180 / Math.PI).toFixed(2);
     info.innerHTML = `
-      <div class="meta__row"><span>${im.name}</span><span>${im.width}×${im.height}</span></div>
-      ${ex.model ? `<div class="meta__row"><span>카메라</span><span>${ex.model}</span></div>` : ''}
-      ${ex.lens ? `<div class="meta__row"><span>렌즈</span><span>${ex.lens}</span></div>` : ''}
+      <div class="meta__row"><span>${esc(im.name)}</span><span>${im.width}×${im.height}</span></div>
+      ${ex.model ? `<div class="meta__row"><span>카메라</span><span>${esc(ex.model)}</span></div>` : ''}
+      ${ex.lens ? `<div class="meta__row"><span>렌즈</span><span>${esc(ex.lens)}</span></div>` : ''}
       ${ex.focal_length ? `<div class="meta__row"><span>초점거리</span><span>${ex.focal_length}mm</span></div>` : ''}
       <div class="meta__row"><span>추정 화각</span><span>${im.fov_hint.toFixed(1)}°</span></div>
       ${par ? `<div class="meta__row"><span>yaw / pitch / roll</span><span>${deg(par.yaw)} / ${deg(par.pitch)} / ${deg(par.roll)}</span></div>` : ''}`;
@@ -306,9 +310,9 @@ function paintCPSelectors() {
   const ids = Object.keys(p.images).map(Number).sort((a, b) => a - b);
   for (const [sel, slot] of [[$('#cp-a'), 0], [$('#cp-b'), 1]]) {
     const cur = S.cpPair[slot] ?? ids[slot] ?? null;
-    sel.innerHTML = ids.map(i => `<option value="${i}">${i + 1}. ${p.images[i].name}</option>`).join('');
+    sel.innerHTML = ids.map(i => `<option value="${i}">${i + 1}. ${esc(p.images[i].name)}</option>`).join('');
     if (cur != null && ids.includes(cur)) sel.value = cur;
-    S.cpPair[slot] = Number(sel.value);
+    S.cpPair[slot] = sel.value === '' ? null : Number(sel.value);
   }
 }
 
@@ -316,6 +320,7 @@ async function loadCPPair() {
   const [a, b] = S.cpPair;
   if (a == null || b == null || a === b) return;
   const p = S.project;
+  paneA.sel = paneB.sel = -1;
   await paneA.load(`/api/proxy/${a}`, [p.images[a].width, p.images[a].height]);
   await paneB.load(`/api/proxy/${b}`, [p.images[b].width, p.images[b].height]);
   await refreshCPPoints();
@@ -323,15 +328,28 @@ async function loadCPPair() {
 
 async function refreshCPPoints() {
   const [a, b] = S.cpPair;
-  const r = await api.get(`/api/control-points?pair=${a},${b}`);
+  if (a == null || b == null) return;
+  const r = await api.get(`/api/control-points?pair=${a},${b}&include_lines=1`);
+  if (S.cpPair[0] !== a || S.cpPair[1] !== b) return;
   S.cpPoints = r.points;
-  paneA.points = r.points.map(c => ({
-    x: c.img_a === a ? c.xa : c.xb, y: c.img_a === a ? c.ya : c.yb,
-    index: c.index, error: c.error, enabled: c.enabled }));
-  paneB.points = r.points.map(c => ({
-    x: c.img_a === a ? c.xb : c.xa, y: c.img_a === a ? c.yb : c.ya,
-    index: c.index, error: c.error, enabled: c.enabled }));
-  paneA.draw(); paneB.draw();
+  const ptsA = [], ptsB = [];
+  for (const c of r.points) {
+    if (c.img_a === c.img_b) {
+      const target = c.img_a === a ? ptsA : (c.img_a === b ? ptsB : null);
+      if (target) {
+        target.push({ x: c.xa, y: c.ya, index: c.index, error: c.error, enabled: c.enabled, isB: false });
+        target.push({ x: c.xb, y: c.yb, index: c.index, error: c.error, enabled: c.enabled, isB: true });
+      }
+    } else if (c.img_a === a && c.img_b === b) {
+      ptsA.push({ x: c.xa, y: c.ya, index: c.index, error: c.error, enabled: c.enabled, isB: false });
+      ptsB.push({ x: c.xb, y: c.yb, index: c.index, error: c.error, enabled: c.enabled, isB: true });
+    } else if (c.img_a === b && c.img_b === a) {
+      ptsA.push({ x: c.xb, y: c.yb, index: c.index, error: c.error, enabled: c.enabled, isB: true });
+      ptsB.push({ x: c.xa, y: c.ya, index: c.index, error: c.error, enabled: c.enabled, isB: false });
+    }
+  }
+  if (!paneA.isDraggingMarker) { paneA.points = ptsA; paneA.draw(); }
+  if (!paneB.isDraggingMarker) { paneB.points = ptsB; paneB.draw(); }
 
   const errs = r.points.filter(c => c.enabled && c.error > 0).map(c => c.error);
   const rms = errs.length ? Math.sqrt(errs.reduce((s, e) => s + e * e, 0) / errs.length) : 0;
@@ -400,15 +418,18 @@ function paintCPTable() {
     const kindLabel = { auto: '자동', manual: '수동', vertical: '수직선', horizontal: '수평선' }[c.kind] || c.kind;
     tr.innerHTML = `
       <td>${c.index}</td>
-      <td>${(p.images[c.img_a]?.name) || c.img_a}</td>
-      <td>${(p.images[c.img_b]?.name) || c.img_b}</td>
-      <td>${kindLabel}</td>
+      <td>${esc((p.images[c.img_a]?.name) || c.img_a)}</td>
+      <td>${esc((p.images[c.img_b]?.name) || c.img_b)}</td>
+      <td>${esc(kindLabel)}</td>
       <td class="num ${ec}">${c.error ? c.error.toFixed(2) : '—'}</td>
       <td><input type="checkbox" ${c.enabled ? 'checked' : ''} data-i="${c.index}"></td>
       <td><button class="mini" data-del="${c.index}">삭제</button></td>`;
     tr.onclick = e => {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'BUTTON') return;
-      S.cpPair = [c.img_a, c.img_b];
+      const other = c.img_a !== c.img_b
+        ? c.img_b
+        : Object.keys(p.images).map(Number).find(id => id !== c.img_a) ?? c.img_b;
+      S.cpPair = [c.img_a, other];
       paintCPSelectors();
       switchView('cp');
       loadCPPair();
@@ -541,8 +562,8 @@ function bind() {
 
   // 출력 픽셀 직접 입력 — 한쪽을 고치면 다른 쪽은 비율로 따라간다
   const applyWidth = async (w) => {
-    if (!w || w < 64) return;
-    await patchSettings({ out_width: Math.round(w), scale_percent: 100 }, true);
+    if (!Number.isFinite(w) || w < 64) return;
+    await patchSettings({ out_width: Math.min(100000, Math.round(w)), scale_percent: 100 }, true);
   };
   $('#num-width').onchange = e => applyWidth(parseInt(e.target.value, 10));
   $('#num-height').onchange = e => {
@@ -658,7 +679,7 @@ function bind() {
         api.del(`/api/control-points/${sel.index}`).then(async () => {
           paneA.sel = paneB.sel = -1;
           await reload(); await refreshCPPoints();
-        });
+        }).catch(err => toast(err.message, 'bad'));
       }
     }
   });
@@ -678,11 +699,18 @@ async function main() {
     loupe: $(`#loupe-${side}`), loupeCv: $(`#loupe-canvas-${side}`),
     onClick: (x, y, alt) => onPaneClick(side, x, y, alt),
     onDragEnd: async (pt) => {
-      const payload = side === 'a' ? { xa: pt.x, ya: pt.y } : { xb: pt.x, yb: pt.y };
+      if (!pt || pt.index == null || pt.index < 0) return;
+      const payload = pt.isB ? { xb: pt.x, yb: pt.y } : { xa: pt.x, ya: pt.y };
       await api.patch(`/api/control-points/${pt.index}`, payload);
       await refreshCPPoints();
     },
-    onSelect: () => { if (side === 'a') paneB.sel = paneA.sel; else paneA.sel = paneB.sel; paneA.draw(); paneB.draw(); },
+    onSelect: (pt) => {
+      if (!pt) return;
+      const idx = pt.index;
+      paneA.sel = paneA.points.findIndex(p => p.index === idx);
+      paneB.sel = paneB.points.findIndex(p => p.index === idx);
+      paneA.draw(); paneB.draw();
+    },
   });
   paneA = mk('#cp-canvas-a', '.cp-pane[data-side=a]', 'a');
   paneB = mk('#cp-canvas-b', '.cp-pane[data-side=b]', 'b');

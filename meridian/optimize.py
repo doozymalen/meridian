@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.optimize import least_squares
@@ -40,6 +40,7 @@ class OptimizeResult:
     iterations: int
     message: str
     converged: bool
+    points: list = field(default_factory=list)
 
 
 # ---------------------------------------------------------------- 초기값
@@ -49,6 +50,8 @@ def focal_from_homography(H: np.ndarray) -> tuple[float | None, float | None]:
 
     Szeliski 의 표준 해법. H 는 주점이 원점인 좌표계여야 한다.
     """
+    if abs(float(H[2, 2])) < 1e-12:
+        return None, None
     h = H.ravel() / H[2, 2]
     out: list[float | None] = []
 
@@ -84,9 +87,11 @@ def initial_guess(cps, sizes: dict[int, tuple[int, int]],
     쌍별 호모그래피 -> 초점거리 추정 -> 상대 회전 분해 -> 최대 신장 트리로 전파.
     연결이 끊긴 묶음이 있으면 각각 따로 세우고 그룹 목록을 함께 돌려준다.
     """
+    if not sizes:
+        return {}, 1000.0, []
     by_pair: dict[tuple[int, int], list] = defaultdict(list)
     for cp in cps:
-        if cp.enabled and cp.kind in ("auto", "manual"):
+        if cp.enabled and cp.kind in ("auto", "manual") and cp.img_a in sizes and cp.img_b in sizes:
             by_pair[(cp.img_a, cp.img_b)].append(cp)
 
     # 1) 쌍별 호모그래피와 초점거리 후보
@@ -99,7 +104,9 @@ def initial_guess(cps, sizes: dict[int, tuple[int, int]],
         wb, hb = sizes[b]
         pa = np.array([[p.xa - wa / 2, p.ya - ha / 2] for p in pts], np.float64)
         pb = np.array([[p.xb - wb / 2, p.yb - hb / 2] for p in pts], np.float64)
-        H, _ = _fit_homography(pa, pb)
+        # 원본 해상도에 비례한 임계값(약 6px @ 1500px)으로 왜곡이 있는 광각 쌍도 보존한다.
+        thresh = max(3.0, 0.004 * max(wa, wb, 1))
+        H, _ = _fit_homography(pa, pb, thresh=thresh)
         if H is None:
             continue
         homographies[(a, b)] = H
@@ -165,8 +172,11 @@ def initial_guess(cps, sizes: dict[int, tuple[int, int]],
             for n, nxt, H, forward in sorted(adj[cur], key=lambda e: -e[0]):
                 if nxt in seen:
                     continue
-                R_rel = _rotation_from_homography(H if forward else np.linalg.inv(H),
-                                                  f_ref, f_ref)
+                try:
+                    H_dir = H if forward else np.linalg.inv(H)
+                except np.linalg.LinAlgError:
+                    continue
+                R_rel = _rotation_from_homography(H_dir, f_ref, f_ref)
                 if R_rel is None:
                     continue
                 rot[nxt] = rot[cur] @ R_rel
@@ -181,11 +191,11 @@ def initial_guess(cps, sizes: dict[int, tuple[int, int]],
     return params, f_ref, groups
 
 
-def _fit_homography(pa: np.ndarray, pb: np.ndarray):
+def _fit_homography(pa: np.ndarray, pb: np.ndarray, thresh: float = 3.0):
     import cv2
     if len(pa) < 4:
         return None, None
-    H, mask = cv2.findHomography(pa, pb, cv2.RANSAC, 3.0, maxIters=4000, confidence=0.999)
+    H, mask = cv2.findHomography(pa, pb, cv2.RANSAC, thresh, maxIters=4000, confidence=0.999)
     return (H.astype(np.float64) if H is not None else None), mask
 
 
@@ -213,6 +223,8 @@ class _Problem:
     def __init__(self, cps, images: dict[int, ImageParams], lenses: dict[int, Lens],
                  sizes: dict[int, tuple[int, int]], mode: str, anchor: int,
                  f_ref: float):
+        if mode not in (MODE_POSITION, MODE_POSITION_FOV, MODE_FULL, MODE_EVERYTHING):
+            raise ValueError(f"알 수 없는 최적화 모드: {mode}")
         self.sizes = sizes
         self.mode = mode
         self.anchor = anchor
@@ -221,9 +233,17 @@ class _Problem:
         self.lens_ids = sorted(lenses)
         self.images = {i: ImageParams(**vars(p)) for i, p in images.items()}
         self.lenses = {i: Lens(**vars(l)) for i, l in lenses.items()}
+        self._anchor_pose = (
+            self.images[anchor].yaw,
+            self.images[anchor].pitch,
+            self.images[anchor].roll,
+        )
 
-        self.pair_cps = [c for c in cps if c.enabled and c.kind in ("auto", "manual")]
-        self.line_cps = [c for c in cps if c.enabled and c.kind in ("vertical", "horizontal")]
+        # 비활성화된 이미지를 가리키는 제어점은 제외해 KeyError 를 막는다.
+        self.pair_cps = [c for c in cps if c.enabled and c.kind in ("auto", "manual")
+                         and c.img_a in self.images and c.img_b in self.images]
+        self.line_cps = [c for c in cps if c.enabled and c.kind in ("vertical", "horizontal")
+                         and c.img_a in self.images]
 
         # 잔차 함수는 야코비안 한 번에 파라미터 수만큼 호출된다. 제어점 배열을
         # 매번 다시 만들면 그 파이썬 루프가 전체 시간을 잡아먹으므로 여기서
@@ -237,6 +257,10 @@ class _Problem:
                               MODE_FULL: 4, MODE_EVERYTHING: 6}[mode]
         self.img_slots = {i: k for k, i in enumerate(self.img_ids)}
         self.lens_slots = {i: k for k, i in enumerate(self.lens_ids)}
+        self._pair_a_slot = np.array([self.img_slots[c.img_a] for c in self.pair_cps], np.int64) \
+            if self.pair_cps else np.zeros(0, np.int64)
+        self._pair_b_slot = np.array([self.img_slots[c.img_b] for c in self.pair_cps], np.int64) \
+            if self.pair_cps else np.zeros(0, np.int64)
 
     def _group_points(self, first: bool) -> list[tuple[int, np.ndarray, np.ndarray]]:
         """(이미지 id, 해당 제어점 인덱스, 픽셀 좌표) 목록으로 미리 묶는다."""
@@ -268,23 +292,54 @@ class _Problem:
                 x.extend([l.cx / 1000.0, l.cy / 1000.0])
         return np.array(x, np.float64)
 
+    def bounds(self) -> tuple[np.ndarray, np.ndarray]:
+        lb, ub = [], []
+        for _ in self.img_ids:
+            lb.extend([-np.inf, -np.inf, -np.inf])
+            ub.extend([np.inf, np.inf, np.inf])
+        for li in self.lens_ids:
+            l = self.lenses[li]
+            if self.n_lens_params >= 1:
+                fov_max = 176.0 if l.projection == "rectilinear" else 359.0
+                lb.append(np.radians(3.0))
+                ub.append(np.radians(fov_max))
+            if self.n_lens_params >= 4:
+                lb.extend([-0.5, -0.5, -0.5])
+                ub.extend([0.5, 0.5, 0.5])
+            if self.n_lens_params >= 6:
+                lb.extend([-0.5, -0.5])
+                ub.extend([0.5, 0.5])
+        return np.array(lb, np.float64), np.array(ub, np.float64)
+
     def unpack(self, x: np.ndarray) -> None:
         k = 0
         for i in self.img_ids:
             p = self.images[i]
             if i == self.anchor:
-                p.yaw = p.pitch = p.roll = 0.0     # 게이지 고정
+                if self.line_cps:
+                    # 수직/수평선 제약이 있으면 기준 사진도 상하·기울기를 따라 움직여야 수평이 잡힌다.
+                    p.yaw = self._anchor_pose[0]
+                    p.pitch, p.roll = x[k + 1], x[k + 2]
+                else:
+                    p.yaw, p.pitch, p.roll = self._anchor_pose
             else:
                 p.yaw, p.pitch, p.roll = x[k], x[k + 1], x[k + 2]
             k += 3
         for li in self.lens_ids:
             l = self.lenses[li]
             if self.n_lens_params >= 1:
-                l.fov = float(np.clip(np.degrees(x[k]), 3.0, 359.0)); k += 1
+                fov_max = 176.0 if l.projection == "rectilinear" else 359.0
+                l.fov = float(np.clip(np.degrees(x[k]), 3.0, fov_max)); k += 1
             if self.n_lens_params >= 4:
                 l.a, l.b, l.c = float(x[k]), float(x[k + 1]), float(x[k + 2]); k += 3
             if self.n_lens_params >= 6:
                 l.cx, l.cy = float(x[k]) * 1000.0, float(x[k + 1]) * 1000.0; k += 2
+
+    def _focal_vec(self) -> np.ndarray:
+        return np.array(
+            [self.lenses[self.images[i].lens_id].focal_px(*self.sizes[i]) for i in self.img_ids],
+            np.float64,
+        )
 
     # -- 잔차 ------------------------------------------------------
     def rays_for(self, img_id: int, pts: np.ndarray) -> np.ndarray:
@@ -296,6 +351,7 @@ class _Problem:
     def residuals(self, x: np.ndarray) -> np.ndarray:
         self.unpack(x)
         out: list[np.ndarray] = []
+        f_vec = self._focal_vec()
 
         if self.pair_cps:
             va = np.empty((len(self.pair_cps), 3))
@@ -304,7 +360,10 @@ class _Problem:
                 va[idxs] = self.rays_for(img, pts)
             for img, idxs, pts in self._side_b:
                 vb[idxs] = self.rays_for(img, pts)
-            out.append(((va - vb) * self.f_ref * self._weights).ravel())
+            # 고정 f_ref 를 곱하면 열린 파노라마에서 화각을 3도로 줄여 잔차를 0으로 만드는
+            # 퇴화 해가 생긴다. 현재 렌즈 초점거리의 기하평균으로 스케일해 그 붕괴를 막는다.
+            f_pair = np.sqrt(f_vec[self._pair_a_slot] * f_vec[self._pair_b_slot])[:, None]
+            out.append(((va - vb) * f_pair * self._weights).ravel())
 
         for c in self.line_cps:
             # 같은 이미지 안의 두 점이 수직(또는 수평)선 위에 있어야 한다는 조건
@@ -315,7 +374,8 @@ class _Problem:
                 d = np.arctan2(np.sin(lon[0] - lon[1]), np.cos(lon[0] - lon[1]))
             else:
                 d = lat[0] - lat[1]
-            out.append(np.array([d * self.f_ref * c.weight]))
+            fa = f_vec[self.img_slots[c.img_a]]
+            out.append(np.array([d * fa * c.weight]))
 
         if not out:
             return np.zeros(1)
@@ -358,19 +418,59 @@ def optimize(cps, images: dict[int, ImageParams], lenses: dict[int, Lens],
              anchor: int | None = None, max_iter: int = 60,
              robust: bool = True) -> OptimizeResult:
     """번들 조정 본체."""
-    if anchor is None:
+    if not images:
+        raise ValueError("활성화된 이미지가 없습니다")
+    if anchor is None or anchor not in images:
         anchor = sorted(images)[0]
     lens0 = lenses[images[anchor].lens_id]
     w0, h0 = sizes[anchor]
     f_ref = lens0.focal_px(w0, h0)
 
     prob = _Problem(cps, images, lenses, sizes, mode, anchor, f_ref)
+    active_cps = prob.pair_cps + prob.line_cps
+    if not active_cps:
+        return OptimizeResult(
+            images=prob.images, lenses=prob.lenses, rms=0.0,
+            max_error=0.0, per_point=np.zeros(0), iterations=0,
+            message="유효한 제어점이 없습니다", converged=True, points=[],
+        )
+
     x0 = prob.pack()
+    lb, ub = prob.bounds()
+    finite = np.isfinite(lb) | np.isfinite(ub)
+    if finite.any():
+        x0[finite] = np.clip(x0[finite], lb[finite] + 1e-9, ub[finite] - 1e-9)
+
     n_res = len(prob.residuals(x0))
     S = prob.sparsity(n_res, len(x0))
 
+    total_nfev = 0
+    if robust:
+        init_errs = point_errors(prob)
+        init_rms = float(np.sqrt(np.mean(init_errs ** 2))) if init_errs.size else 0.0
+        # 360도 고리 닫힘이나 수동 제어점 추가로 초기 오차가 클 때는 1단계에서 넓은
+        # 척도로 먼저 끌어당겨 붙인 뒤 2단계에서 8px 로 정밀하게 다듬는다.
+        if init_rms > 20.0:
+            coarse_scale = float(np.clip(np.median(init_errs), 32.0, 200.0))
+            warm = least_squares(
+                prob.residuals, x0,
+                bounds=(lb, ub),
+                jac_sparsity=S,
+                method="trf",
+                loss="soft_l1",
+                f_scale=coarse_scale,
+                x_scale="jac",
+                max_nfev=min(25, max_iter) * (len(x0) + 1),
+                ftol=1e-4, xtol=1e-4, gtol=1e-4,
+            )
+            x0 = warm.x
+            total_nfev += int(warm.nfev)
+            if finite.any():
+                x0[finite] = np.clip(x0[finite], lb[finite] + 1e-9, ub[finite] - 1e-9)
+
     res = least_squares(
         prob.residuals, x0,
+        bounds=(lb, ub),
         jac_sparsity=S,
         method="trf",
         loss="soft_l1" if robust else "linear",
@@ -386,25 +486,29 @@ def optimize(cps, images: dict[int, ImageParams], lenses: dict[int, Lens],
     return OptimizeResult(
         images=prob.images, lenses=prob.lenses, rms=rms,
         max_error=float(per_point.max()) if per_point.size else 0.0,
-        per_point=per_point, iterations=int(res.nfev),
+        per_point=per_point, iterations=total_nfev + int(res.nfev),
         message=str(res.message), converged=bool(res.success),
+        points=active_cps,
     )
 
 
 def point_errors(prob: _Problem) -> np.ndarray:
     """제어점별 잔차 크기(픽셀). UI 에서 나쁜 점을 골라낼 때 쓴다."""
+    f_vec = prob._focal_vec()
     errs: list[float] = []
     for c in prob.pair_cps:
         va = prob.rays_for(c.img_a, np.array([[c.xa, c.ya]]))[0]
         vb = prob.rays_for(c.img_b, np.array([[c.xb, c.yb]]))[0]
-        errs.append(float(np.linalg.norm(va - vb) * prob.f_ref))
+        f_pair = float(np.sqrt(f_vec[prob.img_slots[c.img_a]] * f_vec[prob.img_slots[c.img_b]]))
+        errs.append(float(np.linalg.norm(va - vb) * f_pair))
     for c in prob.line_cps:
         v = prob.rays_for(c.img_a, np.array([[c.xa, c.ya], [c.xb, c.yb]]))
         lon = np.arctan2(v[:, 0], v[:, 2])
         lat = np.arcsin(np.clip(v[:, 1], -1, 1))
         d = (np.arctan2(np.sin(lon[0] - lon[1]), np.cos(lon[0] - lon[1]))
              if c.kind == "vertical" else lat[0] - lat[1])
-        errs.append(float(abs(d) * prob.f_ref))
+        fa = float(f_vec[prob.img_slots[c.img_a]])
+        errs.append(float(abs(d) * fa))
     return np.array(errs)
 
 
@@ -422,24 +526,39 @@ def straighten(images: dict[int, ImageParams]) -> dict[int, ImageParams]:
     if len(rights) < 2:
         return images
 
-    # 카메라를 롤 없이 돌려 찍었다면 '오른쪽' 벡터는 모두 수평면 안에 있다.
-    # 따라서 그 벡터들이 이루는 평면의 법선이 곧 수직축이다. SVD 의 최소
-    # 특이벡터가 그 법선이다 — 최대 쪽을 쓰면 수직축이 아니라 벡터들이 가장
-    # 넓게 퍼진 '수평' 방향이 잡혀 파노라마가 통째로 눕는다.
     M = np.array(rights)
-    _, _, vt = np.linalg.svd(M)
-    axis = vt[2] / np.linalg.norm(vt[2])
+    _, sv, vt = np.linalg.svd(M)
+    mean_down = np.mean(downs, axis=0)
 
-    # 법선의 부호는 평균 '아래' 방향으로 맞춘다
-    if float(np.dot(axis, np.mean(downs, axis=0))) < 0:
-        axis = -axis
+    # 세로 파노라마(같은 yaw, 위아래로만 촬영)처럼 right 벡터들이 모두 같은 방향(계수 1)이면
+    # SVD 의 최소 특이벡터가 불확정하므로 평균 down 에서 right 성분을 뺀 축을 쓴다.
+    if sv[1] < 1e-3 * max(float(sv[0]), 1e-12):
+        r0 = np.mean(rights, axis=0)
+        nr0 = float(np.linalg.norm(r0))
+        if nr0 < 1e-9:
+            return images
+        r0 /= nr0
+        proj = mean_down - float(np.dot(mean_down, r0)) * r0
+        np_ = float(np.linalg.norm(proj))
+        if np_ < 1e-9:
+            return images
+        axis = proj / np_
+    else:
+        axis = vt[2] / max(float(np.linalg.norm(vt[2])), 1e-12)
+        if float(np.dot(axis, mean_down)) < 0:
+            axis = -axis
+
     target = np.array([0.0, 1.0, 0.0])
     v = np.cross(axis, target)
-    s, c = np.linalg.norm(v), float(np.dot(axis, target))
-    if s < 1e-9:
+    s, c = float(np.linalg.norm(v)), float(np.dot(axis, target))
+    if c < -1.0 + 1e-9:
+        # 정반대로 뒤집힌 경우 Z축 기준 180도 회전
+        R_fix = np.diag([-1.0, -1.0, 1.0])
+    elif s < 1e-9:
         return images
-    vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
-    R_fix = np.eye(3) + vx + vx @ vx * ((1 - c) / s ** 2)
+    else:
+        vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+        R_fix = np.eye(3) + vx + vx @ vx * (1.0 / max(1.0 + c, 1e-9))
 
     out = {}
     for i, p in images.items():

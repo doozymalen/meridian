@@ -117,7 +117,9 @@
                     <Image x:Name="PreviewImage" Stretch="None"
                            PointerPressed="Preview_PointerPressed"
                            PointerMoved="Preview_PointerMoved"
-                           PointerReleased="Preview_PointerReleased" />
+                           PointerReleased="Preview_PointerReleased"
+                           PointerCanceled="Preview_PointerCanceled"
+                           PointerCaptureLost="Preview_PointerCanceled" />
                 </ScrollViewer>
 
                 <!-- 사진이 없을 때 -->

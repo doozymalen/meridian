@@ -13,8 +13,12 @@ FSPviewer 는 정방형도법(equirectangular) JPEG 을 읽는데, 360x180 을 �
 
 from __future__ import annotations
 
+import os
+import shutil
 import struct
+import uuid
 import zlib
+from pathlib import Path
 
 XMP_NS = b"http://ns.adobe.com/xap/1.0/\x00"
 
@@ -54,6 +58,8 @@ def gpano_fields(layout, width: int, height: int) -> dict[str, str] | None:
         left = int(round(left * sx))
         top = int(round(top * sy))
 
+    pano_w = max(pano_w, width)
+    pano_h = max(pano_h, height)
     left = max(0, min(left, max(0, pano_w - width)))
     top = max(0, min(top, max(0, pano_h - height)))
 
@@ -87,67 +93,127 @@ def build_packet(fields: dict[str, str]) -> bytes:
 
 # ---------------------------------------------------------------- JPEG
 
+_CHUNK_BYTES = 4 * 1024 * 1024
+
+
 def embed_jpeg(path, packet: bytes) -> bool:
-    """JPEG 에 XMP 를 APP1 세그먼트로 끼워 넣는다.
+    """JPEG 에 XMP 를 APP1 세그먼트로 스트리밍·원자적으로 끼워 넣는다.
 
-    APP0/APP1(EXIF) 뒤, 나머지 세그먼트 앞에 넣는다. 이미 XMP 가 있으면
-    갈아 끼운다 — 두 개가 있으면 읽는 쪽이 어느 것을 볼지 알 수 없다.
+    파일 전체를 메모리에 올리거나 원본을 먼저 잘라내지 않아 기가픽셀 파일도 안전하다.
     """
-    data = bytearray(open(path, "rb").read())
-    if data[:2] != b"\xff\xd8":
-        return False
-
+    path = Path(path)
     payload = XMP_NS + packet
     if len(payload) + 2 > 0xFFFF:
         return False                      # 65KB 넘는 XMP 는 분할 규약이 따로 있다
     segment = b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
 
-    i = 2
-    insert_at = 2
-    while i + 4 <= len(data):
-        if data[i] != 0xFF:
-            break
-        marker = data[i + 1]
-        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
-            break
-        seg_len = struct.unpack(">H", bytes(data[i + 2:i + 4]))[0]
-        if seg_len < 2:
-            break
-        end = i + 2 + seg_len
-        if marker == 0xE1 and bytes(data[i + 4:i + 4 + len(XMP_NS)]) == XMP_NS:
-            del data[i:end]               # 옛 XMP 를 걷어내고 그 자리에 넣는다
-            insert_at = i
-            break
-        if 0xE0 <= marker <= 0xEF:
-            insert_at = end
-            i = end
-            continue
-        break                             # SOF/DQT 등이 나오면 여기가 끝
+    # 헤더 앞부분만 읽어 삽입·치환 위치를 찾는다 (실제 픽셀 본문은 스트리밍 복사).
+    with open(path, "rb") as src:
+        head = src.read(512 * 1024)
+        if head[:2] != b"\xff\xd8":
+            return False
 
-    data[insert_at:insert_at] = segment
-    with open(path, "wb") as f:
-        f.write(bytes(data))
-    return True
+        i = 2
+        insert_at = 2
+        skip_start = skip_end = None
+        while i + 4 <= len(head):
+            if head[i] != 0xFF:
+                break
+            marker = head[i + 1]
+            if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+                break
+            seg_len = struct.unpack(">H", head[i + 2:i + 4])[0]
+            if seg_len < 2:
+                break
+            end = i + 2 + seg_len
+            if end > len(head):
+                break
+            if marker == 0xE1 and head[i + 4:i + 4 + len(XMP_NS)] == XMP_NS:
+                skip_start, skip_end = i, end
+                insert_at = i
+                break
+            if 0xE0 <= marker <= 0xEF:
+                insert_at = end
+                i = end
+                continue
+            break                         # SOF/DQT 등이 나오면 여기가 끝
+
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.xmp")
+        try:
+            with open(tmp, "wb") as dst:
+                src.seek(0)
+                if skip_start is not None:
+                    if skip_start > 0:
+                        dst.write(src.read(skip_start))
+                    dst.write(segment)
+                    src.seek(skip_end)
+                else:
+                    dst.write(src.read(insert_at))
+                    dst.write(segment)
+                shutil.copyfileobj(src, dst, _CHUNK_BYTES)
+                dst.flush()
+                os.fsync(dst.fileno())
+            os.replace(tmp, path)
+            return True
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
 
 
 # ---------------------------------------------------------------- PNG
 
+_PNG_XMP_PREFIX = b"XML:com.adobe.xmp\x00"
+
+
 def embed_png(path, packet: bytes) -> bool:
-    """PNG 는 iTXt 청크에 넣는다 (키워드는 XMP 규약이 정해 둔 것)."""
-    data = open(path, "rb").read()
-    if data[:8] != b"\x89PNG\r\n\x1a\n":
-        return False
-    body = (b"XML:com.adobe.xmp\x00"      # 키워드
-            b"\x00\x00"                   # 압축 안 함, 압축 방식 0
-            b"\x00\x00"                   # 언어 태그 없음, 번역된 키워드 없음
+    """PNG 는 iTXt 청크에 스트리밍·원자적으로 넣는다."""
+    path = Path(path)
+    body = (_PNG_XMP_PREFIX             # 키워드
+            + b"\x00\x00"                 # 압축 안 함, 압축 방식 0
+            + b"\x00\x00"                 # 언어 태그 없음, 번역된 키워드 없음
             + packet)
     chunk = (struct.pack(">I", len(body)) + b"iTXt" + body
              + struct.pack(">I", zlib.crc32(b"iTXt" + body) & 0xFFFFFFFF))
-    # IHDR(8 + 25바이트) 바로 뒤에 넣는다
-    at = 8 + 25
-    with open(path, "wb") as f:
-        f.write(data[:at] + chunk + data[at:])
-    return True
+
+    with open(path, "rb") as src:
+        sig_ihdr = src.read(33)
+        if len(sig_ihdr) < 33 or sig_ihdr[:8] != b"\x89PNG\r\n\x1a\n" or sig_ihdr[12:16] != b"IHDR":
+            return False
+        ihdr_len = struct.unpack(">I", sig_ihdr[8:12])[0]
+        at = 8 + 12 + ihdr_len            # signature(8) + IHDR(len+type+data+crc)
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.xmp")
+        try:
+            with open(tmp, "wb") as dst:
+                src.seek(0)
+                dst.write(src.read(at))
+                dst.write(chunk)
+                # IHDR 바로 뒤에 옛 XMP 청크가 이미 있다면 건너뛴다
+                peek = src.read(8)
+                if len(peek) == 8 and peek[4:8] == b"iTXt":
+                    clen = struct.unpack(">I", peek[:4])[0]
+                    tag_data = src.read(min(clen, len(_PNG_XMP_PREFIX)))
+                    if tag_data == _PNG_XMP_PREFIX:
+                        rem = clen - len(tag_data) + 4  # +4 CRC
+                        src.seek(rem, 1)
+                    else:
+                        dst.write(peek)
+                        dst.write(tag_data)
+                else:
+                    dst.write(peek)
+                shutil.copyfileobj(src, dst, _CHUNK_BYTES)
+                dst.flush()
+                os.fsync(dst.fileno())
+            os.replace(tmp, path)
+            return True
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
 
 
 def embed(path, layout, width: int, height: int) -> bool:
@@ -156,11 +222,11 @@ def embed(path, layout, width: int, height: int) -> bool:
     if not fields:
         return False
     packet = build_packet(fields)
-    ext = str(path).lower().rsplit(".", 1)[-1]
+    ext = Path(path).suffix.lower()
     try:
-        if ext in ("jpg", "jpeg"):
+        if ext in (".jpg", ".jpeg"):
             return embed_jpeg(path, packet)
-        if ext == "png":
+        if ext == ".png":
             return embed_png(path, packet)
     except Exception:
         return False

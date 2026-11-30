@@ -87,19 +87,23 @@ public sealed partial class MainWindow : Window
         Editor.Changed += async () => { try { await RefreshAsync(); } catch { } };
 
         Root.KeyDown += OnKeyDown;
-        Activated += OnFirstActivated;
-        Closed += (_, _) => _engine.Dispose();
+        Root.Loaded += (_, _) => _ = EnsureStartedAsync();
+        Activated += (_, _) => _ = EnsureStartedAsync();
+        Closed += (_, _) => { _closing = true; _engine.Dispose(); };
     }
 
-    private bool _started;
-    private async void OnFirstActivated(object sender, WindowActivatedEventArgs e)
+    private bool _started, _closing, _jobBusy, _dialogOpen;
+    private int _photoGen, _liveSliderGen, _qualityGen;
+
+    private async Task EnsureStartedAsync()
     {
-        if (_started) return;
+        if (_started || _closing || Root.XamlRoot is null) return;
         _started = true;
         try
         {
             SetStatus("엔진을 켜는 중…");
             await _engine.StartAsync();
+            if (_closing) return;
             await RefreshAsync();
             SetStatus("");
         }
@@ -140,6 +144,7 @@ public sealed partial class MainWindow : Window
 
     private async Task FillPhotosAsync()
     {
+        int gen = ++_photoGen;
         var images = _project?["images"]?.AsObject();
         if (images is null) { _photos.Clear(); return; }
         var ids = images.Select(kv => int.Parse(kv.Key)).OrderBy(i => i).ToList();
@@ -152,7 +157,7 @@ public sealed partial class MainWindow : Window
 
         int? selected = (PhotoList.SelectedItem as PhotoItem)?.Id;
         foreach (int gone in _thumbs.Keys.Except(ids).ToList()) _thumbs.Remove(gone);
-        _photos.Clear();
+        var built = new List<PhotoItem>(ids.Count);
         foreach (int id in ids)
         {
             var im = images[id.ToString()]!;
@@ -166,7 +171,8 @@ public sealed partial class MainWindow : Window
                 catch { thumb = null; }
                 _thumbs[id] = thumb;
             }
-            _photos.Add(new PhotoItem
+            if (gen != _photoGen || _closing) return;
+            built.Add(new PhotoItem
             {
                 Id = id,
                 Name = Path.GetFileName(path),
@@ -178,6 +184,9 @@ public sealed partial class MainWindow : Window
                 IsAnchor = id == anchor,
             });
         }
+        if (gen != _photoGen || _closing) return;
+        _photos.Clear();
+        foreach (var item in built) _photos.Add(item);
         if (selected is int sel) PhotoList.SelectedItem = _photos.FirstOrDefault(p => p.Id == sel);
     }
 
@@ -217,8 +226,10 @@ public sealed partial class MainWindow : Window
             HfovSlider.Maximum = hmax; VfovSlider.Maximum = vmax;
             HfovBox.Maximum = hmax; VfovBox.Maximum = vmax;
             double h = Setting("hfov"), v = Setting("vfov");
-            if (h > 0) { HfovSlider.Value = h; HfovBox.Value = h; }
-            if (v > 0) { VfovSlider.Value = v; VfovBox.Value = v; }
+            double hShow = (double.IsFinite(h) && h > 0) ? Math.Clamp(h, HfovSlider.Minimum, hmax) : Math.Min(60, hmax);
+            double vShow = (double.IsFinite(v) && v > 0) ? Math.Clamp(v, VfovSlider.Minimum, vmax) : Math.Min(45, vmax);
+            HfovSlider.Value = HfovBox.Value = hShow;
+            VfovSlider.Value = VfovBox.Value = vShow;
 
             if (_layout?["full_size"] is JsonArray fs && fs.Count > 1)
             {
@@ -311,14 +322,26 @@ public sealed partial class MainWindow : Window
 
     private async Task ReportAsync(string message)
     {
-        var dlg = new ContentDialog
+        if (_closing || Root.XamlRoot is null) return;
+        if (_dialogOpen)
         {
-            XamlRoot = Root.XamlRoot,
-            Title = "문제가 생겼습니다",
-            Content = message,
-            CloseButtonText = "확인",
-        };
-        await dlg.ShowAsync();
+            SetStatus(message);
+            return;
+        }
+        _dialogOpen = true;
+        try
+        {
+            var dlg = new ContentDialog
+            {
+                XamlRoot = Root.XamlRoot,
+                Title = "문제가 생겼습니다",
+                Content = message,
+                CloseButtonText = "확인",
+            };
+            await dlg.ShowAsync();
+        }
+        catch { SetStatus(message); }
+        finally { _dialogOpen = false; }
     }
 
     // ---------------------------------------------------------------- 사진과 작업
@@ -335,12 +358,16 @@ public sealed partial class MainWindow : Window
 
     private async void AddPhotos_Click(object sender, RoutedEventArgs e)
     {
-        var picker = new FileOpenPicker { ViewMode = PickerViewMode.Thumbnail };
-        foreach (var ext in ImageExtensions) picker.FileTypeFilter.Add(ext);
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, Hwnd);
-        var files = await picker.PickMultipleFilesAsync();
-        if (files is null || files.Count == 0) return;
-        await AddPathsAsync(files.Select(f => f.Path).ToList());
+        try
+        {
+            var picker = new FileOpenPicker { ViewMode = PickerViewMode.Thumbnail };
+            foreach (var ext in ImageExtensions) picker.FileTypeFilter.Add(ext);
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, Hwnd);
+            var files = await picker.PickMultipleFilesAsync();
+            if (files is null || files.Count == 0 || _closing) return;
+            await AddPathsAsync(files.Select(f => f.Path).ToList());
+        }
+        catch (Exception ex) { await ReportAsync(ex.Message); }
     }
 
     /// <summary>파일 선택창과 끌어다 놓기가 함께 쓰는 경로.</summary>
@@ -412,12 +439,16 @@ public sealed partial class MainWindow : Window
     {
         DropOverlay.Visibility = Visibility.Collapsed;
         if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
-        List<string> files;
-        var deferral = e.GetDeferral();
-        try { files = AcceptableFiles(await e.DataView.GetStorageItemsAsync()); }
-        catch { files = new(); }
-        finally { deferral.Complete(); }
-        await AddPathsAsync(files);
+        try
+        {
+            List<string> files;
+            var deferral = e.GetDeferral();
+            try { files = AcceptableFiles(await e.DataView.GetStorageItemsAsync()); }
+            catch { files = new(); }
+            finally { deferral.Complete(); }
+            await AddPathsAsync(files);
+        }
+        catch (Exception ex) { await ReportAsync(ex.Message); }
     }
 
     // ---------------------------------------------------------------- 사진 목록 메뉴
@@ -526,6 +557,9 @@ public sealed partial class MainWindow : Window
     {
         try
         {
+            EndLive();
+            _intended = null;
+            _orientGen++;
             await _engine.PostAsync("/api/straighten");
             await RefreshAsync();
             await RenderPreviewAsync();
@@ -537,6 +571,10 @@ public sealed partial class MainWindow : Window
     private async Task<JsonNode?> RunJobAsync(string title, string path, object? body,
                                               bool cancellable = false)
     {
+        if (_jobBusy || _dialogOpen || _closing || Root.XamlRoot is null) return null;
+        _jobBusy = true;
+        _dialogOpen = true;
+        if (_previewJob is { } pj) { _ = _engine.CancelJobAsync(pj); }
         var bar = new ProgressBar { Minimum = 0, Maximum = 1, Width = 280 };
         var msg = new TextBlock { Text = "…", Opacity = 0.7 };
         var dlg = new ContentDialog
@@ -546,19 +584,35 @@ public sealed partial class MainWindow : Window
             Content = new StackPanel { Spacing = 10, Children = { bar, msg } },
         };
         string? jid = null;
+        bool cancelRequested = false;
         if (cancellable)
         {
             dlg.CloseButtonText = "취소";
-            dlg.CloseButtonClick += (_, _) => { if (jid != null) _ = _engine.CancelJobAsync(jid); };
+            dlg.CloseButtonClick += (_, args) =>
+            {
+                args.Cancel = true;
+                cancelRequested = true;
+                msg.Text = "중단하는 중…";
+                if (jid != null) _ = _engine.CancelJobAsync(jid);
+            };
         }
         _ = dlg.ShowAsync();
         try
         {
             return await _engine.RunAsync(path, body,
                 (f, m) => { bar.Value = f; msg.Text = m; },
-                id => jid = id);
+                id =>
+                {
+                    jid = id;
+                    if (cancelRequested) _ = _engine.CancelJobAsync(id);
+                });
         }
-        finally { dlg.Hide(); }
+        finally
+        {
+            _jobBusy = false;
+            _dialogOpen = false;
+            try { dlg.Hide(); } catch { }
+        }
     }
 
     // ---------------------------------------------------------------- 미리보기
@@ -677,12 +731,13 @@ public sealed partial class MainWindow : Window
     {
         if (!_dragging) return;
         var p = e.GetCurrentPoint(Root).Position;
-        double h = HfovBox.Value, v = VfovBox.Value;
+        double h = double.IsFinite(HfovBox.Value) && HfovBox.Value > 0 ? HfovBox.Value : Setting("hfov", 60);
+        double v = double.IsFinite(VfovBox.Value) && VfovBox.Value > 0 ? VfovBox.Value : Setting("vfov", 45);
         if (_dragRoll)
         {
             // 그림 가운데를 축으로 시작점에서 지금 점까지 돈 각도 (화면 좌표는 아래가 +)
-            var c = new Windows.Foundation.Point(
-                PreviewScroll.ActualWidth / 2, PreviewScroll.ActualHeight / 2);
+            var c = PreviewScroll.TransformToVisual(Root).TransformPoint(
+                new Windows.Foundation.Point(PreviewScroll.ActualWidth / 2, PreviewScroll.ActualHeight / 2));
             double a0 = Math.Atan2(-(_dragStart.Y - c.Y), _dragStart.X - c.X);
             double a1 = Math.Atan2(-(p.Y - c.Y), p.X - c.X);
             double d = (a1 - a0) * 180 / Math.PI;
@@ -706,12 +761,26 @@ public sealed partial class MainWindow : Window
     {
         if (!_dragging) return;
         _dragging = false;
-        PreviewImage.ReleasePointerCapture(e.Pointer);
+        try { PreviewImage.ReleasePointerCapture(e.Pointer); } catch { }
         var t = EndLive();
         if (t is { } v) ApplyOrientation(v.Yaw, v.Pitch, v.Roll);
     }
 
-    private static double Wrap180(double a) => (a + 540) % 360 - 180;
+    private void Preview_PointerCanceled(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_dragging) return;
+        _dragging = false;
+        try { PreviewImage.ReleasePointerCapture(e.Pointer); } catch { }
+        var t = EndLive();
+        if (t is { } v) ApplyOrientation(v.Yaw, v.Pitch, v.Roll);
+    }
+
+    private static double Wrap180(double a)
+    {
+        double x = (a + 180) % 360;
+        if (x < 0) x += 360;
+        return x - 180;
+    }
 
     private void BeginLive()
     {
@@ -793,6 +862,9 @@ public sealed partial class MainWindow : Window
     private void Projection_Changed(object s, SelectionChangedEventArgs e)
     {
         if (_suppress || ProjectionCombo.SelectedIndex < 0) return;
+        EndLive();
+        _intended = null;
+        _orientGen++;
         _ = ApplySettingAsync("projection", ProjKeys[ProjectionCombo.SelectedIndex]);
     }
     private void Seam_Changed(object s, SelectionChangedEventArgs e)
@@ -813,8 +885,18 @@ public sealed partial class MainWindow : Window
     private void Wb_Click(object s, RoutedEventArgs e) => _ = ApplySettingAsync("per_channel", WbCheck.IsChecked == true);
     private void Vig_Click(object s, RoutedEventArgs e) => _ = ApplySettingAsync("vignetting", VigCheck.IsChecked == true);
     private void FillGaps_Click(object s, RoutedEventArgs e) => _ = ApplySettingAsync("fill_gaps", FillGapsCheck.IsChecked == true);
-    private void Quality_Changed(object s, RangeBaseValueChangedEventArgs e)
-        => _ = ApplySettingAsync("quality", (int)QualitySlider.Value);
+    private async void Quality_Changed(object s, RangeBaseValueChangedEventArgs e)
+    {
+        if (_suppress) return;
+        try
+        {
+            int gen = ++_qualityGen;
+            await Task.Delay(250);
+            if (gen == _qualityGen && !_closing)
+                await ApplySettingAsync("quality", (int)QualitySlider.Value);
+        }
+        catch (Exception ex) { SetStatus(ex.Message); }
+    }
     private void Format_Changed(object s, SelectionChangedEventArgs e)
     {
         if (_suppress || FormatCombo.SelectedIndex < 0) return;
@@ -835,53 +917,83 @@ public sealed partial class MainWindow : Window
     }
 
     // 방향
-    private void Orient_SliderChanged(object s, RangeBaseValueChangedEventArgs e)
+    private async void Orient_SliderChanged(object s, RangeBaseValueChangedEventArgs e)
     {
         if (_suppress) return;
-        _suppress = true;
-        YawBox.Value = Math.Round(YawSlider.Value, 1);
-        PitchBox.Value = Math.Round(PitchSlider.Value, 1);
-        RollBox.Value = Math.Round(RollSlider.Value, 1);
-        _suppress = false;
-        ShowLive((YawSlider.Value, PitchSlider.Value, RollSlider.Value, HfovBox.Value, VfovBox.Value));
+        try
+        {
+            _suppress = true;
+            YawBox.Value = Math.Round(YawSlider.Value, 1);
+            PitchBox.Value = Math.Round(PitchSlider.Value, 1);
+            RollBox.Value = Math.Round(RollSlider.Value, 1);
+            _suppress = false;
+            double h = double.IsFinite(HfovBox.Value) && HfovBox.Value > 0 ? HfovBox.Value : Setting("hfov", 60);
+            double v = double.IsFinite(VfovBox.Value) && VfovBox.Value > 0 ? VfovBox.Value : Setting("vfov", 45);
+            ShowLive((YawSlider.Value, PitchSlider.Value, RollSlider.Value, h, v));
+            int gen = ++_liveSliderGen;
+            await Task.Delay(350);
+            if (gen == _liveSliderGen && _liveActive && !_dragging && !_closing)
+            {
+                EndLive();
+                ApplyOrientation(YawSlider.Value, PitchSlider.Value, RollSlider.Value);
+            }
+        }
+        catch (Exception ex) { _suppress = false; SetStatus(ex.Message); }
     }
     private void Orient_BoxChanged(object s, NumberBoxValueChangedEventArgs e)
     {
-        if (_suppress || double.IsNaN(e.NewValue)) return;
+        if (_suppress || double.IsNaN(e.NewValue) || !double.IsFinite(YawBox.Value)
+            || !double.IsFinite(PitchBox.Value) || !double.IsFinite(RollBox.Value)) return;
         _suppress = true;
         YawSlider.Value = YawBox.Value; PitchSlider.Value = PitchBox.Value; RollSlider.Value = RollBox.Value;
         _suppress = false;
+        _liveSliderGen++;
         EndLive();
         ApplyOrientation(YawBox.Value, PitchBox.Value, RollBox.Value);
     }
     private void ApplyOrient_Click(object s, RoutedEventArgs e)
     {
+        _liveSliderGen++;
         EndLive();
-        ApplyOrientation(YawBox.Value, PitchBox.Value, RollBox.Value);
+        double y = double.IsFinite(YawBox.Value) ? YawBox.Value : 0;
+        double p = double.IsFinite(PitchBox.Value) ? PitchBox.Value : 0;
+        double r = double.IsFinite(RollBox.Value) ? RollBox.Value : 0;
+        ApplyOrientation(y, p, r);
     }
     private void ResetOrient_Click(object s, RoutedEventArgs e)
     {
+        _liveSliderGen++;
         EndLive();
         ApplyOrientation(0, 0, 0);
     }
 
     // 화각
-    private void Fov_SliderChanged(object s, RangeBaseValueChangedEventArgs e)
+    private async void Fov_SliderChanged(object s, RangeBaseValueChangedEventArgs e)
     {
         if (_suppress) return;
-        _suppress = true;
-        HfovBox.Value = Math.Round(HfovSlider.Value, 1);
-        VfovBox.Value = Math.Round(VfovSlider.Value, 1);
-        _suppress = false;
-        var o = CurrentOrientation();
-        ShowLive((o.Yaw, o.Pitch, o.Roll, HfovSlider.Value, VfovSlider.Value));
+        try
+        {
+            _suppress = true;
+            HfovBox.Value = Math.Round(HfovSlider.Value, 1);
+            VfovBox.Value = Math.Round(VfovSlider.Value, 1);
+            _suppress = false;
+            var o = CurrentOrientation();
+            ShowLive((o.Yaw, o.Pitch, o.Roll, HfovSlider.Value, VfovSlider.Value));
+            int gen = ++_liveSliderGen;
+            await Task.Delay(350);
+            if (gen == _liveSliderGen && _liveActive && !_dragging && !_closing)
+                await ApplyFovAsync(HfovSlider.Value, VfovSlider.Value);
+        }
+        catch (Exception ex) { _suppress = false; SetStatus(ex.Message); }
     }
     private void Fov_BoxChanged(object s, NumberBoxValueChangedEventArgs e)
     {
-        if (_suppress || double.IsNaN(e.NewValue)) return;
+        if (_suppress || double.IsNaN(e.NewValue) || !double.IsFinite(HfovBox.Value)
+            || !double.IsFinite(VfovBox.Value) || HfovBox.Value <= 0 || VfovBox.Value <= 0) return;
         _suppress = true;
         HfovSlider.Value = HfovBox.Value; VfovSlider.Value = VfovBox.Value;
         _suppress = false;
+        _liveSliderGen++;
         _ = ApplyFovAsync(HfovBox.Value, VfovBox.Value);
     }
     private async Task ApplyFovAsync(double h, double v)
@@ -932,16 +1044,16 @@ public sealed partial class MainWindow : Window
 
     private async void Export_Click(object sender, RoutedEventArgs e)
     {
-        if (!Optimized) { await ReportAsync("먼저 자동 정렬을 해주세요"); return; }
-        string fmt = SettingStr("format", "jpg");
-        var picker = new FileSavePicker { SuggestedFileName = "panorama" };
-        picker.FileTypeChoices.Add(fmt.ToUpperInvariant(), new List<string> { "." + fmt });
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, Hwnd);
-        var file = await picker.PickSaveFileAsync();
-        if (file is null) return;
-
         try
         {
+            if (!Optimized) { await ReportAsync("먼저 자동 정렬을 해주세요"); return; }
+            string fmt = SettingStr("format", "jpg");
+            var picker = new FileSavePicker { SuggestedFileName = "panorama" };
+            picker.FileTypeChoices.Add(fmt.ToUpperInvariant(), new List<string> { "." + fmt });
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, Hwnd);
+            var file = await picker.PickSaveFileAsync();
+            if (file is null || _closing) return;
+
             var r = await RunJobAsync("내보내는 중", "/api/render", new { path = file.Path }, cancellable: true);
             if (r?["path"]?.GetValue<string>() is { } p)
                 await _engine.PostAsync("/api/reveal", new { path = p });

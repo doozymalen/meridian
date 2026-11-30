@@ -10,14 +10,17 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
 import traceback
 import uuid
-from dataclasses import asdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, fields
 from pathlib import Path
 
 import cv2
@@ -30,7 +33,7 @@ from pydantic import BaseModel
 from . import features, live, optimize as opt, photometric, render, sysmem
 from .camera import ImageParams, Lens, pixels_to_rays, rays_to_pixels, rotation_matrix, lens_inverse_lut
 from .features import ControlPoint
-from .images import SUPPORTED_EXT, build_proxy, build_thumb, cache_key, imwrite
+from .images import SUPPORTED_EXT, build_proxy, build_thumb, cache_key, imwrite, register
 from .project import Project, RenderSettings
 from .warp import clamp_fov, compute_layout
 
@@ -61,17 +64,33 @@ def _data_root() -> Path:
     return ROOT
 
 
+def _sweep_previews(cache_dir: Path, keep: int = 5) -> None:
+    """옛 미리보기 캐시 파일(preview_*.jpg)을 정리해 디스크가 무한정 쌓이지 않게 한다."""
+    try:
+        files = sorted(cache_dir.glob("preview_*.jpg"),
+                       key=lambda f: f.stat().st_mtime, reverse=True)
+    except OSError:
+        return
+    for old in files[keep:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
 DATA = _data_root()
 CACHE = DATA / "cache"
 PROJECTS = DATA / "projects"
 CACHE.mkdir(parents=True, exist_ok=True)
 PROJECTS.mkdir(parents=True, exist_ok=True)
 render.sweep_scratch(CACHE)
+_sweep_previews(CACHE, keep=0)
 
 app = FastAPI(title="Meridian")
 
 STATE: dict = {"project": Project(), "path": None}
 JOBS: dict[str, dict] = {}
+JOBS_LOCK = threading.Lock()
 LOCK = threading.Lock()
 
 
@@ -85,6 +104,20 @@ class Cancelled(Exception):
     """사용자가 작업을 중단시켰다. 실패가 아니므로 따로 다룬다."""
 
 
+def _prune_jobs_locked() -> None:
+    now = time.time()
+    stale = [k for k, v in JOBS.items() if v.get("done") and now - v.get("finished", now) > 600]
+    for k in stale:
+        JOBS.pop(k, None)
+    if len(JOBS) > 64:
+        done_ids = sorted(
+            (v.get("finished", v.get("started", 0)), k)
+            for k, v in JOBS.items() if v.get("done")
+        )
+        for _, k in done_ids[:max(0, len(JOBS) - 64)]:
+            JOBS.pop(k, None)
+
+
 def run_job(fn, label: str, cancellable: bool = False) -> str:
     """오래 걸리는 작업을 스레드로 돌리고 job id 를 준다.
 
@@ -94,31 +127,42 @@ def run_job(fn, label: str, cancellable: bool = False) -> str:
     남기게 된다.
     """
     jid = uuid.uuid4().hex[:12]
-    JOBS[jid] = {"stage": "start", "frac": 0.0, "message": label,
-                 "done": False, "error": None, "result": None,
-                 "cancellable": cancellable, "cancelled": False,
-                 "started": time.time()}
+    with JOBS_LOCK:
+        _prune_jobs_locked()
+        JOBS[jid] = {"stage": "start", "frac": 0.0, "message": label,
+                     "done": False, "error": None, "result": None,
+                     "cancellable": cancellable, "cancelled": False,
+                     "started": time.time()}
 
     def progress(stage: str, frac: float, message: str):
-        j = JOBS.get(jid)
-        if not j:
-            return
-        if j.get("cancel"):
-            raise Cancelled()
-        j.update(stage=stage, frac=float(np.clip(frac, 0, 1)), message=message)
+        with JOBS_LOCK:
+            j = JOBS.get(jid)
+            if not j:
+                return
+            if j.get("cancel"):
+                raise Cancelled()
+            j.update(stage=stage, frac=float(np.clip(frac, 0, 1)), message=message)
 
     def worker():
         try:
             res = fn(progress)
-            JOBS[jid].update(done=True, frac=1.0, result=res, stage="done",
-                             message="완료", elapsed=time.time() - JOBS[jid]["started"])
+            with JOBS_LOCK:
+                if jid in JOBS:
+                    now = time.time()
+                    JOBS[jid].update(done=True, frac=1.0, result=res, stage="done",
+                                     message="완료", elapsed=now - JOBS[jid]["started"],
+                                     finished=now)
         except Cancelled:
-            JOBS[jid].update(done=True, cancelled=True, stage="cancelled",
-                             message="취소했습니다")
+            with JOBS_LOCK:
+                if jid in JOBS:
+                    JOBS[jid].update(done=True, cancelled=True, stage="cancelled",
+                                     message="취소했습니다", finished=time.time())
         except Exception as e:
             traceback.print_exc()
-            JOBS[jid].update(done=True, error=f"{type(e).__name__}: {e}", stage="error",
-                             message="실패")
+            with JOBS_LOCK:
+                if jid in JOBS:
+                    JOBS[jid].update(done=True, error=f"{type(e).__name__}: {e}", stage="error",
+                                     message="실패", finished=time.time())
 
     sysmem.start_heavy_thread(worker)
     return jid
@@ -126,21 +170,23 @@ def run_job(fn, label: str, cancellable: bool = False) -> str:
 
 @app.get("/api/job/{jid}")
 def job_status(jid: str):
-    j = JOBS.get(jid)
-    if not j:
-        raise HTTPException(404, "그런 작업이 없습니다")
-    return {k: v for k, v in j.items() if k not in ("started", "cancel")}
+    with JOBS_LOCK:
+        j = JOBS.get(jid)
+        if not j:
+            raise HTTPException(404, "그런 작업이 없습니다")
+        return {k: v for k, v in j.items() if k not in ("started", "finished", "cancel")}
 
 
 @app.post("/api/job/{jid}/cancel")
 def job_cancel(jid: str):
-    j = JOBS.get(jid)
-    if not j:
-        raise HTTPException(404, "그런 작업이 없습니다")
-    if j["done"]:
-        return {"ok": False, "reason": "이미 끝났습니다"}
-    j["cancel"] = True
-    j["message"] = "중단하는 중…"
+    with JOBS_LOCK:
+        j = JOBS.get(jid)
+        if not j:
+            raise HTTPException(404, "그런 작업이 없습니다")
+        if j["done"]:
+            return {"ok": False, "reason": "이미 끝났습니다"}
+        j["cancel"] = True
+        j["message"] = "중단하는 중…"
     return {"ok": True}
 
 
@@ -167,8 +213,10 @@ class NewProject(BaseModel):
 
 @app.post("/api/project/new")
 def new_project(req: NewProject):
-    STATE["project"] = Project(name=req.name)
-    STATE["path"] = None
+    with LOCK:
+        STATE["project"] = Project(name=req.name)
+        STATE["path"] = None
+    live.invalidate()
     return project_payload()
 
 
@@ -176,14 +224,21 @@ class SavePath(BaseModel):
     path: str | None = None
 
 
+def _safe_filename(name: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", name or "").strip(" .")
+    return cleaned or "panorama"
+
+
 @app.post("/api/project/save")
 def save_project(req: SavePath):
-    path = req.path or STATE["path"]
-    if not path:
-        path = str(PROJECTS / f"{P().name or 'panorama'}.meridian")
-    P().save(Path(path))
-    STATE["path"] = str(path)
-    return {"path": STATE["path"]}
+    with LOCK:
+        path = req.path or STATE["path"]
+        if not path:
+            path = str(PROJECTS / f"{_safe_filename(P().name)}.meridian")
+        P().save(Path(path))
+        STATE["path"] = str(path)
+        out_path = STATE["path"]
+    return {"path": out_path}
 
 
 @app.post("/api/project/open")
@@ -193,9 +248,15 @@ def open_project(req: SavePath):
         if not picked:
             return {"cancelled": True}
         req.path = picked[0]
-    STATE["project"] = Project.load(Path(req.path))
-    STATE["path"] = req.path
-    P().refresh_exif()
+    try:
+        loaded = Project.load(Path(req.path))
+    except Exception as e:
+        raise HTTPException(400, f"프로젝트를 열 수 없습니다: {e}")
+    with LOCK:
+        STATE["project"] = loaded
+        STATE["path"] = req.path
+        P().refresh_exif()
+    live.invalidate()
     return project_payload()
 
 
@@ -240,8 +301,11 @@ def _pick_files_mac(kind: str) -> list[str]:
     return [ln for ln in r.stdout.strip().splitlines() if ln]
 
 
-def _pick_files_tk(kind: str) -> list[str]:
-    """tkinter 파일 선택창. 윈도우와 리눅스에서 쓴다."""
+_TK_LOCK = threading.Lock()
+_TK_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _pick_files_tk_on_thread(kind: str) -> list[str]:
     try:
         import tkinter as tk
         from tkinter import filedialog
@@ -264,6 +328,16 @@ def _pick_files_tk(kind: str) -> list[str]:
         return list(picked)
     finally:
         root.destroy()
+
+
+def _pick_files_tk(kind: str) -> list[str]:
+    """tkinter 파일 선택창. 윈도우 Tcl 스레드 친화성 오류를 피하려고 전용 단일 스레드에서 연다."""
+    global _TK_EXECUTOR
+    with _TK_LOCK:
+        if _TK_EXECUTOR is None:
+            _TK_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tk-dialog")
+        fut = _TK_EXECUTOR.submit(_pick_files_tk_on_thread, kind)
+    return fut.result()
 
 
 class AddImages(BaseModel):
@@ -289,14 +363,18 @@ def add_images(req: AddImages):
         added = []
         with LOCK:
             known = {im.path for im in P().images.values()}
-            for k, path in enumerate(paths):
-                if path in known:
-                    continue
-                progress("add", (k + 1) / len(paths), f"불러오는 중 {k + 1}/{len(paths)} — {Path(path).name}")
-                try:
-                    added.append(P().add_image(path, CACHE).to_dict())
-                except Exception as e:
-                    progress("add", (k + 1) / len(paths), f"건너뜀: {Path(path).name} ({e})")
+        pending = [path for path in paths if path not in known]
+        for k, path in enumerate(pending):
+            progress("add", (k + 1) / max(1, len(pending)), f"불러오는 중 {k + 1}/{len(pending)} — {Path(path).name}")
+            try:
+                # 무거운 RAW/프록시 디코딩은 잠금 밖에서 수행해 다른 요청을 막지 않는다.
+                img = register(path, 0, CACHE)
+                with LOCK:
+                    if any(im.path == path for im in P().images.values()):
+                        continue
+                    added.append(P().attach_image(img).to_dict())
+            except Exception as e:
+                progress("add", (k + 1) / max(1, len(pending)), f"건너뜀: {Path(path).name} ({e})")
         return {"added": added}
 
     return {"job": run_job(work, "사진 불러오는 중")}
@@ -357,7 +435,10 @@ def get_thumb(image_id: int):
     p = P()
     if image_id not in p.images:
         raise HTTPException(404, "없는 이미지")
-    return FileResponse(build_thumb(p.images[image_id].path, CACHE), media_type="image/jpeg")
+    try:
+        return FileResponse(build_thumb(p.images[image_id].path, CACHE), media_type="image/jpeg")
+    except OSError as e:
+        raise HTTPException(404, f"원본 파일을 읽을 수 없습니다: {e}")
 
 
 @app.get("/api/proxy/{image_id}")
@@ -365,8 +446,11 @@ def get_proxy(image_id: int):
     p = P()
     if image_id not in p.images:
         raise HTTPException(404, "없는 이미지")
-    _, path = build_proxy(p.images[image_id].path, CACHE)
-    return FileResponse(path, media_type="image/jpeg")
+    try:
+        _, path = build_proxy(p.images[image_id].path, CACHE)
+        return FileResponse(path, media_type="image/jpeg")
+    except OSError as e:
+        raise HTTPException(404, f"원본 파일을 읽을 수 없습니다: {e}")
 
 
 # ---------------------------------------------------------------- 정렬
@@ -388,22 +472,30 @@ def align(req: AlignReq):
 
         if req.detect:
             proxies, scales = {}, {}
-            from concurrent.futures import ThreadPoolExecutor, as_completed
-            import os
-            
+            stop_proxy = threading.Event()
+
             def load_proxy(img_id, path):
+                if stop_proxy.is_set():
+                    return img_id, None
                 img, _ = build_proxy(path, CACHE)
                 return img_id, img
-                
-            with ThreadPoolExecutor(max_workers=os.cpu_count() or 8) as ex:
+
+            with ThreadPoolExecutor(max_workers=sysmem.workers(120)) as ex:
                 futures = {ex.submit(load_proxy, i, p.images[i].path): i for i in ids}
                 completed = 0
-                for fut in as_completed(futures):
-                    i, img = fut.result()
-                    proxies[i] = img
-                    scales[i] = p.images[i].proxy_scale
-                    completed += 1
-                    progress("proxy", 0.15 * completed / len(ids), f"프록시 준비 {completed}/{len(ids)}")
+                try:
+                    for fut in as_completed(futures):
+                        i, img = fut.result()
+                        if img is not None:
+                            proxies[i] = img
+                            scales[i] = p.images[i].proxy_scale
+                        completed += 1
+                        progress("proxy", 0.15 * completed / len(ids), f"프록시 준비 {completed}/{len(ids)}")
+                except BaseException:
+                    stop_proxy.set()
+                    for f in futures:
+                        f.cancel()
+                    raise
 
             def sub(stage, frac, msg):
                 base = {"detect": 0.15, "match": 0.45, "verify": 0.5}.get(stage, 0.5)
@@ -411,11 +503,12 @@ def align(req: AlignReq):
                 progress(stage, base + span * frac, msg)
 
             cps, stats = features.find_control_points(proxies, scales, sub, req.max_features)
-            manual = [c for c in p.control_points if c.kind != "auto"]
-            p.control_points = manual + cps
+            with LOCK:
+                manual = [c for c in p.control_points if c.kind != "auto"]
+                p.control_points = manual + cps
 
         progress("solve", 0.8, "초기 자세 추정 중…")
-        cps = p.control_points
+        cps = list(p.control_points)
         if not cps:
             raise ValueError("제어점을 찾지 못했습니다. 사진이 실제로 겹치는지 확인해 주세요")
         trusted = all(str(p.images[i].fov_source).startswith("EXIF") for i in ids)
@@ -425,17 +518,23 @@ def align(req: AlignReq):
         for i, q in init.items():
             if i in p.params:
                 q.lens_id = p.params[i].lens_id
-        if trusted:
-            for lid, lens in p.lenses.items():
-                users = [i for i in ids if p.params[i].lens_id == lid]
-                if users:
-                    lens.fov = p.images[users[0]].fov_hint
 
-        # '자세만' 단계는 건너뛴다. 화각을 고정한 채로 풀면 0.5도만 어긋나도
-        # 자세가 그 오차를 떠안으려 하면서 반복 한도까지 헤맨다. 화각을 함께
-        # 풀면 같은 데이터에서 훨씬 빨리, 더 낮은 잔차로 내려간다.
+        work_lenses = {lid: Lens(**vars(lens)) for lid, lens in p.lenses.items()}
+        for lid, lens in work_lenses.items():
+            users = [i for i in ids if p.params[i].lens_id == lid]
+            if not users:
+                continue
+            if trusted:
+                lens.fov = p.images[users[0]].fov_hint
+            elif f_ref > 0 and p.images[users[0]].width > 0:
+                # EXIF 화각을 못 믿을 때는 초기 추정 초점거리와 렌즈 화각을 맞춰 둔다.
+                lens.fov = float(np.clip(
+                    np.degrees(2.0 * np.arctan(p.images[users[0]].width / (2.0 * f_ref))),
+                    10.0, 170.0,
+                ))
+
         progress("solve", 0.86, "번들 조정 — 자세 + 화각")
-        r = opt.optimize(cps, init, p.lenses, p.sizes(), opt.MODE_POSITION_FOV, p.anchor)
+        r = opt.optimize(cps, init, work_lenses, p.sizes(), opt.MODE_POSITION_FOV, p.anchor)
         if req.mode in (opt.MODE_FULL, opt.MODE_EVERYTHING):
             progress("solve", 0.95, "번들 조정 — 렌즈 왜곡 포함")
             r = opt.optimize(cps, r.images, r.lenses, p.sizes(), req.mode, p.anchor)
@@ -445,8 +544,7 @@ def align(req: AlignReq):
             p.lenses.update(r.lenses)
             if req.straighten:
                 p.params.update(opt.straighten(p.active_params()))
-            for c, e in zip([c for c in cps if c.enabled and c.kind in ("auto", "manual")],
-                            r.per_point):
+            for c, e in zip(r.points, r.per_point):
                 c.error = float(e)
             p.optimized = True
             p.last_rms = r.rms
@@ -454,6 +552,7 @@ def align(req: AlignReq):
                                       p.settings.projection)
             # 다시 정렬하면 사진이 덮는 범위가 달라진다. 화각은 처음 그릴 때 새로 맞춘다.
             p.settings.hfov = p.settings.vfov = 0.0
+        live.invalidate()
 
         # 정렬이 끝나야 겹침 대응점을 알 수 있으므로 비네팅은 여기서 추정한다
         progress("photo", 0.97, "렌즈 비네팅 재는 중…")
@@ -521,19 +620,24 @@ class OptimizeReq(BaseModel):
 def reoptimize(req: OptimizeReq):
     def work(progress):
         p = P()
+        active = p.active_params()
+        if not active:
+            raise ValueError("활성화된 이미지가 없습니다")
         progress("solve", 0.3, "번들 조정 중…")
-        r = opt.optimize(p.control_points, p.active_params(), p.lenses, p.sizes(),
+        r = opt.optimize(p.control_points, active, p.lenses, p.sizes(),
                          req.mode, p.anchor)
         with LOCK:
             p.params.update(r.images)
             p.lenses.update(r.lenses)
             if req.straighten:
                 p.params.update(opt.straighten(p.active_params()))
-            for c, e in zip([c for c in p.control_points
-                             if c.enabled and c.kind in ("auto", "manual")], r.per_point):
+            for c, e in zip(r.points, r.per_point):
                 c.error = float(e)
             p.optimized = True
             p.last_rms = r.rms
+            p.layout = compute_layout(p.active_params(), p.lenses, p.sizes(),
+                                      p.settings.projection)
+        live.invalidate()
         return {"rms": r.rms, "max_error": r.max_error, "converged": r.converged,
                 "fov": {str(i): l.fov for i, l in p.lenses.items()}}
     return {"job": run_job(work, "최적화 중")}
@@ -544,19 +648,33 @@ def do_straighten():
     with LOCK:
         P().params.update(opt.straighten(P().active_params()))
         P().layout = None
+    live.invalidate()
     return project_payload()
 
 
 # ---------------------------------------------------------------- 제어점
 
 @app.get("/api/control-points")
-def list_cps(pair: str | None = None):
+def list_cps(pair: str | None = None, include_lines: bool = False):
+    pair_ids: tuple[int, int] | None = None
+    if pair is not None:
+        parts = pair.split(",")
+        if len(parts) != 2:
+            raise HTTPException(400, "pair 형식이 올바르지 않습니다")
+        try:
+            pair_ids = (int(parts[0]), int(parts[1]))
+        except ValueError:
+            raise HTTPException(400, "pair 번호가 올바르지 않습니다")
+
     cps = P().control_points
     out = []
     for n, c in enumerate(cps):
-        if pair:
-            a, b = (int(x) for x in pair.split(","))
-            if {c.img_a, c.img_b} != {a, b}:
+        if pair_ids is not None:
+            a, b = pair_ids
+            same_pair = {c.img_a, c.img_b} == {a, b}
+            single_line = (include_lines and c.img_a == c.img_b
+                           and c.img_a in (a, b) and c.kind in ("vertical", "horizontal"))
+            if not (same_pair or single_line):
                 continue
         d = c.to_dict()
         d["index"] = n
@@ -593,26 +711,31 @@ class CPPatch(BaseModel):
 
 @app.patch("/api/control-points/{index}")
 def patch_cp(index: int, req: CPPatch):
-    cps = P().control_points
-    if not 0 <= index < len(cps):
-        raise HTTPException(404, "없는 제어점")
-    if req.enabled is not None:
-        cps[index].enabled = req.enabled
-    if req.weight is not None:
-        cps[index].weight = req.weight
-    if req.xa is not None:
-        cps[index].xa = req.xa
-    if req.ya is not None:
-        cps[index].ya = req.ya
-    if req.xb is not None:
-        cps[index].xb = req.xb
-    if req.yb is not None:
-        cps[index].yb = req.yb
-    
-    # Swift's ControlPoint model requires 'index'
-    d = cps[index].to_dict()
-    d["index"] = index
-    return d
+    for k in ("weight", "xa", "ya", "xb", "yb"):
+        v = getattr(req, k)
+        if v is not None and not math.isfinite(v):
+            raise HTTPException(400, f"유효하지 않은 값: {k}")
+    with LOCK:
+        cps = P().control_points
+        if not 0 <= index < len(cps):
+            raise HTTPException(404, "없는 제어점")
+        if req.enabled is not None:
+            cps[index].enabled = req.enabled
+        if req.weight is not None:
+            cps[index].weight = req.weight
+        if req.xa is not None:
+            cps[index].xa = req.xa
+        if req.ya is not None:
+            cps[index].ya = req.ya
+        if req.xb is not None:
+            cps[index].xb = req.xb
+        if req.yb is not None:
+            cps[index].yb = req.yb
+
+        # Swift's ControlPoint model requires 'index'
+        d = cps[index].to_dict()
+        d["index"] = index
+        return d
 
 
 @app.delete("/api/control-points/{index}")
@@ -681,31 +804,47 @@ def suggest_cp(req: CPSuggest):
         if bool(np.all(ok)):
             guess = (float(px[0, 0]), float(px[0, 1]))
 
-    ka, kb = 1.0 / sa.proxy_scale, 1.0 / sb.proxy_scale     # 원본 -> 프록시
-    half = max(8, int(req.patch * ka / 2))
-    cx, cy = int(round(req.xa * ka)), int(round(req.ya * ka))
+    ka = 1.0 / max(sa.proxy_scale, 1e-6)                   # 원본 -> 프록시
+    kb = 1.0 / max(sb.proxy_scale, 1e-6)
     ha, wa = proxy_a.shape[:2]
-    if not (half <= cx < wa - half and half <= cy < ha - half):
-        raise HTTPException(400, "가장자리라 견본을 뜰 수 없습니다")
+    hb, wb = proxy_b.shape[:2]
+    half = max(8, min(int(req.patch * ka / 2), (min(wa, ha, wb, hb) - 2) // 2))
+    if half < 4:
+        raise HTTPException(400, "이미지가 너무 작아 견본을 뜰 수 없습니다")
+    # 가장자리 근처를 눌러도 400 오류로 끊기지 않고 안쪽으로 클램프해 견본을 뜬다.
+    cx = int(np.clip(round(req.xa * ka), half, wa - half - 1))
+    cy = int(np.clip(round(req.ya * ka), half, ha - half - 1))
     tmpl = proxy_a[cy - half:cy + half, cx - half:cx + half]
 
-    hb, wb = proxy_b.shape[:2]
-    if guess:
+    def _search_region(x0: int, y0: int, x1: int, y1: int):
+        region = proxy_b[y0:y1, x0:x1]
+        if region.shape[0] < tmpl.shape[0] or region.shape[1] < tmpl.shape[1]:
+            return None
+        res = cv2.matchTemplate(region, tmpl, cv2.TM_CCOEFF_NORMED)
+        _, sc, _, loc = cv2.minMaxLoc(res)
+        return float(sc), (x0 + loc[0] + half) / kb, (y0 + loc[1] + half) / kb
+
+    score = -1.0
+    bx = wb * 0.5 / kb
+    by = hb * 0.5 / kb
+    if guess and 0.0 <= guess[0] < sb.width and 0.0 <= guess[1] < sb.height:
         gx, gy = guess[0] * kb, guess[1] * kb
         rad = max(24, int(req.search * kb))
-    else:
-        gx, gy, rad = wb / 2, hb / 2, max(wb, hb)
-    x0 = int(np.clip(gx - rad, 0, wb - 1)); x1 = int(np.clip(gx + rad, 1, wb))
-    y0 = int(np.clip(gy - rad, 0, hb - 1)); y1 = int(np.clip(gy + rad, 1, hb))
-    region = proxy_b[y0:y1, x0:x1]
-    if region.shape[0] < tmpl.shape[0] or region.shape[1] < tmpl.shape[1]:
-        raise HTTPException(400, "탐색 범위가 견본보다 작습니다")
+        x0 = int(np.clip(gx - rad, 0, max(0, wb - tmpl.shape[1])))
+        x1 = int(np.clip(gx + rad, min(wb, x0 + tmpl.shape[1]), wb))
+        y0 = int(np.clip(gy - rad, 0, max(0, hb - tmpl.shape[0])))
+        y1 = int(np.clip(gy + rad, min(hb, y0 + tmpl.shape[0]), hb))
+        hit = _search_region(x0, y0, x1, y1)
+        if hit is not None:
+            score, bx, by = hit
 
-    res = cv2.matchTemplate(region, tmpl, cv2.TM_CCOEFF_NORMED)
-    _, score, _, loc = cv2.minMaxLoc(res)
-    bx = (x0 + loc[0] + half) / kb
-    by = (y0 + loc[1] + half) / kb
-    return {"xb": float(bx), "yb": float(by), "score": float(score),
+    # 정렬 전이거나 예측 위치에서 못 찾았으면 B 전체에서 다시 찾는다
+    if score < 0.45:
+        hit_full = _search_region(0, 0, wb, hb)
+        if hit_full is not None and hit_full[0] > score:
+            score, bx, by = hit_full
+
+    return {"xb": float(bx), "yb": float(by), "score": float(max(0.0, score)),
             "guessed": guess is not None,
             "guess": {"xb": guess[0], "yb": guess[1]} if guess else None}
 
@@ -720,15 +859,18 @@ class ParamPatch(BaseModel):
 
 @app.patch("/api/params/{image_id}")
 def patch_params(image_id: int, req: ParamPatch):
-    p = P()
-    if image_id not in p.params:
-        raise HTTPException(404, "없는 이미지")
-    q = p.params[image_id]
-    for k in ("yaw", "pitch", "roll"):
-        v = getattr(req, k)
-        if v is not None:
-            setattr(q, k, float(np.radians(v)))
-    return {"image_id": image_id, "params": asdict(q)}
+    with LOCK:
+        p = P()
+        if image_id not in p.params:
+            raise HTTPException(404, "없는 이미지")
+        q = p.params[image_id]
+        for k in ("yaw", "pitch", "roll"):
+            v = getattr(req, k)
+            if v is not None:
+                if not math.isfinite(v):
+                    raise HTTPException(400, f"유효하지 않은 각도: {k}")
+                setattr(q, k, float(np.radians(v)))
+        return {"image_id": image_id, "params": asdict(q)}
 
 
 class LensPatch(BaseModel):
@@ -741,42 +883,65 @@ class LensPatch(BaseModel):
 
 @app.patch("/api/lenses/{lens_id}")
 def patch_lens(lens_id: int, req: LensPatch):
-    p = P()
-    if lens_id not in p.lenses:
-        raise HTTPException(404, "없는 렌즈")
-    l = p.lenses[lens_id]
-    for k in ("fov", "projection", "a", "b", "c"):
-        v = getattr(req, k)
-        if v is not None:
-            setattr(l, k, v)
-    return asdict(l)
+    with LOCK:
+        p = P()
+        if lens_id not in p.lenses:
+            raise HTTPException(404, "없는 렌즈")
+        l = p.lenses[lens_id]
+        for k in ("fov", "a", "b", "c"):
+            v = getattr(req, k)
+            if v is not None:
+                if not math.isfinite(v):
+                    raise HTTPException(400, f"유효하지 않은 렌즈 값: {k}")
+                if k == "fov":
+                    v = float(np.clip(v, 3.0, 359.0))
+                else:
+                    v = float(np.clip(v, -0.5, 0.5))
+                setattr(l, k, v)
+        if req.projection is not None:
+            l.projection = req.projection
+        return asdict(l)
 
 
 # ---------------------------------------------------------------- 설정·렌더
 
+_SETTING_FIELDS = {f.name for f in fields(RenderSettings)}
+
+
 @app.patch("/api/settings")
 def patch_settings(req: dict):
-    s = P().settings
-    changed_layout = False
-    for k, v in req.items():
-        if hasattr(s, k):
-            # 배치를 버리는 건 투영 방식이 바뀔 때뿐이다. 배치에는 사용자가 정한
-            # 파노라마 방향(좌우·상하·기울기)이 들어 있고, 크기는 렌더할 때마다
-            # 그 위에서 새로 계산된다. 예전엔 출력 크기만 바꿔도 배치를 지워서,
-            # 리틀 플래닛(상하 -90°)을 1024 로 내보내면 방향이 사라진 채
-            # 엉뚱한 그림이 나왔다.
+    with LOCK:
+        s = P().settings
+        changed_layout = False
+        for k, v in req.items():
+            if k not in _SETTING_FIELDS:
+                continue
+            if isinstance(v, float) and not math.isfinite(v):
+                raise HTTPException(400, f"유효하지 않은 설정 값: {k}")
+            if k == "quality":
+                v = int(np.clip(int(v), 1, 100))
+            elif k == "scale_percent":
+                v = float(np.clip(float(v), 1.0, 1000.0))
+            elif k in ("out_width", "max_dim"):
+                v = int(np.clip(int(v), 0, 200_000))
+            elif k == "low_freq":
+                v = float(np.clip(float(v), 0.0, 2.0))
+            elif k == "num_bands":
+                v = int(np.clip(int(v), 0, 12))
+            elif k in ("hfov", "vfov"):
+                v = float(np.clip(float(v), 0.0, 360.0))
             if k == "projection" and getattr(s, k) != v:
                 changed_layout = True
             setattr(s, k, v)
-    if changed_layout:
-        P().layout = None
-        # 화각의 뜻이 투영마다 다르다 (직선 투영에 360도는 없다). 새로 맞춘다.
-        if "hfov" not in req and "vfov" not in req:
-            s.hfov = s.vfov = 0.0
-    if "hfov" in req or "vfov" in req:
-        if s.hfov > 0 and s.vfov > 0:
-            s.hfov, s.vfov = clamp_fov(s.projection, s.hfov, s.vfov)
-    return s.to_dict()
+        if changed_layout:
+            P().layout = None
+            # 화각의 뜻이 투영마다 다르다 (직선 투영에 360도는 없다). 새로 맞춘다.
+            if "hfov" not in req and "vfov" not in req:
+                s.hfov = s.vfov = 0.0
+        if "hfov" in req or "vfov" in req:
+            if s.hfov > 0 and s.vfov > 0:
+                s.hfov, s.vfov = clamp_fov(s.projection, s.hfov, s.vfov)
+        return s.to_dict()
 
 
 @app.get("/api/layout")
@@ -823,6 +988,7 @@ def preview(req: PreviewReq):
                                               show_seams=req.show_seams, progress=progress)
         name = f"preview_{uuid.uuid4().hex[:10]}.jpg"
         imwrite(CACHE / name, img, [cv2.IMWRITE_JPEG_QUALITY, 88])
+        _sweep_previews(CACHE, keep=5)
         full = render._layout_for(p, center=lay.center)
         native = compute_layout(p.active_params(), p.lenses, p.sizes(),
                                 p.settings.projection, center=lay.center,
@@ -862,6 +1028,8 @@ def live_frame(req: LiveReq):
     if img is None:
         raise HTTPException(409, "원판을 준비하는 중입니다")
     ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 82])
+    if not ok:
+        raise HTTPException(500, "프레임 인코딩 실패")
     return Response(content=buf.tobytes(), media_type="image/jpeg")
 
 
@@ -937,16 +1105,26 @@ def _watch_parent():
         """
         if IS_WIN:
             import ctypes
+            from ctypes import wintypes
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             STILL_ACTIVE = 259
-            k32 = ctypes.windll.kernel32
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+
             handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, parent)
             if not handle:
                 return False
-            code = ctypes.c_ulong()
-            ok = k32.GetExitCodeProcess(handle, ctypes.byref(code))
-            k32.CloseHandle(handle)
-            return bool(ok) and code.value == STILL_ACTIVE
+            try:
+                code = wintypes.DWORD()
+                ok = k32.GetExitCodeProcess(handle, ctypes.byref(code))
+                return bool(ok) and code.value == STILL_ACTIVE
+            finally:
+                k32.CloseHandle(handle)
         try:
             os.kill(parent, 0)              # POSIX: 신호 0 은 존재 확인만 한다
             return True

@@ -43,6 +43,13 @@ final class PreviewViewController: NSViewController {
     /// 화면에 맞춘 상태인지. 사용자가 직접 확대·축소하면 풀린다. 맞춘 상태면
     /// 그림이 바뀌어도, 창 크기가 바뀌어도 늘 다시 맞춘다.
     private var fitted = true
+    private var magnifyObserver: NSObjectProtocol?
+
+    deinit {
+        if let magnifyObserver {
+            NotificationCenter.default.removeObserver(magnifyObserver)
+        }
+    }
 
     override func loadView() {
         let root = NSView()
@@ -78,7 +85,7 @@ final class PreviewViewController: NSViewController {
             self.onOrientDrag?(phase, Double(delta.x) / w, -Double(delta.y) / w, roll)
         }
         // 트랙패드로 직접 확대하면 '맞춤' 상태를 푼다
-        NotificationCenter.default.addObserver(
+        magnifyObserver = NotificationCenter.default.addObserver(
             forName: NSScrollView.didEndLiveMagnifyNotification, object: scroll, queue: .main
         ) { [weak self] _ in MainActor.assumeIsolated { self?.fitted = false } }
 
@@ -227,12 +234,16 @@ final class PreviewViewController: NSViewController {
         alignButton.keyEquivalent = ""
         switch s {
         case .empty:
+            imageView.image = nil
+            fitted = true
             emptyBox.isHidden = false
             alignBox.isHidden = true
             renderBox.isHidden = true
             scroll.isHidden = true
             statusLabel.stringValue = ""
         case .needsAlign(let n):
+            imageView.image = nil
+            fitted = true
             alignButton.keyEquivalent = "\r"
             emptyBox.isHidden = true
             alignBox.isHidden = false
@@ -386,12 +397,19 @@ final class OrientDragImageView: NSImageView {
         if image != nil { addCursorRect(visibleRect, cursor: .openHand) }
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { end() }
+    }
+
+    override func cancelOperation(_ sender: Any?) { end() }
+
     override func mouseDown(with e: NSEvent) { begin(e, roll: e.modifierFlags.contains(.option)) }
     override func mouseDragged(with e: NSEvent) { move(e) }
-    override func mouseUp(with e: NSEvent) { end() }
+    override func mouseUp(with e: NSEvent) { if !rolling { end() } }
     override func rightMouseDown(with e: NSEvent) { begin(e, roll: true) }
     override func rightMouseDragged(with e: NSEvent) { move(e) }
-    override func rightMouseUp(with e: NSEvent) { end() }
+    override func rightMouseUp(with e: NSEvent) { if rolling { end() } }
 
     private func begin(_ e: NSEvent, roll: Bool) {
         // 끄는 중에 두 번째 누름이 들어오면 무시한다 — 시작점이 새로 잡혀 튄다
