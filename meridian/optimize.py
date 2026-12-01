@@ -21,7 +21,15 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.sparse import lil_matrix
 
-from .camera import ImageParams, Lens, matrix_to_ypr, pixels_to_rays, rotation_matrix
+from .camera import (
+    ImageParams,
+    Lens,
+    _poly_d,
+    distort_forward,
+    matrix_to_ypr,
+    pixels_to_rays,
+    rotation_matrix,
+)
 
 # 무엇까지 함께 풀지 고르는 단계. 뒤로 갈수록 미지수가 늘어난다.
 MODE_POSITION = "position"            # yaw/pitch/roll 만
@@ -94,8 +102,9 @@ def initial_guess(cps, sizes: dict[int, tuple[int, int]],
         if cp.enabled and cp.kind in ("auto", "manual") and cp.img_a in sizes and cp.img_b in sizes:
             by_pair[(cp.img_a, cp.img_b)].append(cp)
 
-    # 1) 쌍별 호모그래피와 초점거리 후보
+    # 1) 쌍별 호모그래피와 초점거리 후보 + 카이랄리티(앞면) 통과 인라이어 수집
     homographies: dict[tuple[int, int], np.ndarray] = {}
+    pair_inliers: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
     focal_votes: dict[int, list[float]] = defaultdict(list)
     for (a, b), pts in by_pair.items():
         if len(pts) < 4:
@@ -106,14 +115,25 @@ def initial_guess(cps, sizes: dict[int, tuple[int, int]],
         pb = np.array([[p.xb - wb / 2, p.yb - hb / 2] for p in pts], np.float64)
         # 원본 해상도에 비례한 임계값(약 6px @ 1500px)으로 왜곡이 있는 광각 쌍도 보존한다.
         thresh = max(3.0, 0.004 * max(wa, wb, 1))
-        H, _ = _fit_homography(pa, pb, thresh=thresh)
-        if H is None:
+        H, mask = _fit_homography(pa, pb, thresh=thresh)
+        if H is None or mask is None:
+            continue
+        inl = mask.ravel().astype(bool)
+        w_out = H[2, 0] * pa[:, 0] + H[2, 1] * pa[:, 1] + H[2, 2]
+        if inl.any() and float(np.median(w_out[inl])) < 0:
+            H = -H
+            w_out = -w_out
+        if float(np.linalg.det(H)) <= 1e-8:
+            continue
+        good = inl & (w_out > 1e-6)
+        if int(good.sum()) < 4:
             continue
         homographies[(a, b)] = H
+        pair_inliers[(a, b)] = (pa[good], pb[good])
         fa, fb = focal_from_homography(H)
         for img, f, (w, h) in ((a, fa, (wa, ha)), (b, fb, (wb, hb))):
             # 터무니없는 값은 버린다 (화각 3도 ~ 200도 범위)
-            if f and 0.28 * w < f < 20.0 * w:
+            if f and 0.25 * w < f < 20.0 * w:
                 focal_votes[img].append(f)
 
     # 2) 초점거리 합의 — EXIF 힌트가 있으면 함께 고려한다
@@ -131,11 +151,17 @@ def initial_guess(cps, sizes: dict[int, tuple[int, int]],
         if hs:
             hint_f = float(np.median(hs))
 
-    # EXIF 가 믿을 만하면 그쪽을 쓴다. 호모그래피 추정은 회전각이 작거나
-    # 렌즈 왜곡이 있으면 쉽게 10% 넘게 빗나가는데, 초기값이 어긋나면
-    # 번들 조정이 훨씬 오래 헤맨다.
+    # EXIF 가 믿을 만하면 우선 쓰되, 리사이즈된 JPEG 에 옛 센서 태그가 남아 기하 추정과
+    # 크게(>2.2배) 어긋나면 호모그래피 중앙값을 따른다.
     if trusted_fov and hint_f:
-        f_ref = hint_f
+        if len(all_f) >= 3:
+            med_h = float(np.median(all_f))
+            if med_h > 0 and (hint_f / med_h > 2.2 or med_h / hint_f > 2.2):
+                f_ref = med_h
+            else:
+                f_ref = hint_f
+        else:
+            f_ref = hint_f
     elif all_f:
         f_ref = float(np.median(all_f))
     elif hint_f:
@@ -144,13 +170,13 @@ def initial_guess(cps, sizes: dict[int, tuple[int, int]],
         w0, h0 = next(iter(sizes.values()))
         f_ref = w0 / 2 / np.tan(np.radians(50.0) / 2)
 
-    # 3) 최대 신장 트리로 회전 전파
+    # 3) 최대 신장 트리로 회전 전파 (3D 광선 Kabsch 정렬)
     node_ids = sorted(sizes)
-    adj: dict[int, list[tuple[int, int, np.ndarray, bool]]] = defaultdict(list)
-    for (a, b), H in homographies.items():
-        n = len(by_pair[(a, b)])
-        adj[a].append((n, b, H, True))
-        adj[b].append((n, a, H, False))
+    adj: dict[int, list[tuple[int, int, np.ndarray, np.ndarray]]] = defaultdict(list)
+    for (a, b), (pa, pb) in pair_inliers.items():
+        n = len(pa)
+        adj[a].append((n, b, pa, pb))
+        adj[b].append((n, a, pb, pa))
 
     params = {i: ImageParams() for i in node_ids}
     seen: set[int] = set()
@@ -169,16 +195,10 @@ def initial_guess(cps, sizes: dict[int, tuple[int, int]],
         while frontier:
             frontier.sort()
             _, cur = frontier.pop(0)
-            for n, nxt, H, forward in sorted(adj[cur], key=lambda e: -e[0]):
+            for n, nxt, pa, pb in sorted(adj[cur], key=lambda e: -e[0]):
                 if nxt in seen:
                     continue
-                try:
-                    H_dir = H if forward else np.linalg.inv(H)
-                except np.linalg.LinAlgError:
-                    continue
-                R_rel = _rotation_from_homography(H_dir, f_ref, f_ref)
-                if R_rel is None:
-                    continue
+                R_rel = _rotation_from_rays(pa, pb, f_ref, f_ref)
                 rot[nxt] = rot[cur] @ R_rel
                 seen.add(nxt)
                 group.append(nxt)
@@ -199,11 +219,24 @@ def _fit_homography(pa: np.ndarray, pb: np.ndarray, thresh: float = 3.0):
     return (H.astype(np.float64) if H is not None else None), mask
 
 
+def _rotation_from_rays(pa: np.ndarray, pb: np.ndarray, fa: float, fb: float) -> np.ndarray:
+    """중심 기준 2D 인라이어 픽셀 쌍으로부터 3D 단위광선 SO(3) 상대 회전 R (R_b = R_a @ R)을 구한다."""
+    ca = np.column_stack([pa[:, 0], pa[:, 1], np.full(len(pa), max(fa, 1e-6), np.float64)])
+    cb = np.column_stack([pb[:, 0], pb[:, 1], np.full(len(pb), max(fb, 1e-6), np.float64)])
+    ca /= np.maximum(np.linalg.norm(ca, axis=1, keepdims=True), 1e-12)
+    cb /= np.maximum(np.linalg.norm(cb, axis=1, keepdims=True), 1e-12)
+    u, _, vt = np.linalg.svd(cb.T @ ca)
+    d = 1.0 if np.linalg.det(u @ vt) >= 0 else -1.0
+    return (u @ np.diag([1.0, 1.0, d]) @ vt).T
+
+
 def _rotation_from_homography(H: np.ndarray, fa: float, fb: float) -> np.ndarray | None:
     """H (A -> B) 와 초점거리로부터 상대 회전 R (B -> A 방향 카메라 자세)."""
     Ka = np.diag([fa, fa, 1.0])
     Kb = np.diag([fb, fb, 1.0])
     M = np.linalg.inv(Kb) @ H @ Ka
+    if float(np.linalg.det(M)) < 0:
+        M = -M
     # 가장 가까운 회전 행렬로 사영 (직교 프로크루스테스)
     u, s, vt = np.linalg.svd(M)
     if s[2] < 1e-9:
@@ -261,6 +294,12 @@ class _Problem:
             if self.pair_cps else np.zeros(0, np.int64)
         self._pair_b_slot = np.array([self.img_slots[c.img_b] for c in self.pair_cps], np.int64) \
             if self.pair_cps else np.zeros(0, np.int64)
+        self._f_init = np.array(
+            [self.lenses[self.images[i].lens_id].focal_px(*self.sizes[i]) for i in self.img_ids],
+            np.float64,
+        )
+        self._r_grid = np.linspace(0.0, 1.6, 17)
+        self._dr_grid = np.diff(self._r_grid)
 
     def _group_points(self, first: bool) -> list[tuple[int, np.ndarray, np.ndarray]]:
         """(이미지 id, 해당 제어점 인덱스, 픽셀 좌표) 목록으로 미리 묶는다."""
@@ -300,12 +339,12 @@ class _Problem:
         for li in self.lens_ids:
             l = self.lenses[li]
             if self.n_lens_params >= 1:
-                fov_max = 176.0 if l.projection == "rectilinear" else 359.0
+                fov_max = 165.0 if l.projection == "rectilinear" else 359.0
                 lb.append(np.radians(3.0))
                 ub.append(np.radians(fov_max))
             if self.n_lens_params >= 4:
-                lb.extend([-0.5, -0.5, -0.5])
-                ub.extend([0.5, 0.5, 0.5])
+                lb.extend([-0.20, -0.35, -0.20])
+                ub.extend([0.20, 0.35, 0.20])
             if self.n_lens_params >= 6:
                 lb.extend([-0.5, -0.5])
                 ub.extend([0.5, 0.5])
@@ -328,18 +367,12 @@ class _Problem:
         for li in self.lens_ids:
             l = self.lenses[li]
             if self.n_lens_params >= 1:
-                fov_max = 176.0 if l.projection == "rectilinear" else 359.0
+                fov_max = 165.0 if l.projection == "rectilinear" else 359.0
                 l.fov = float(np.clip(np.degrees(x[k]), 3.0, fov_max)); k += 1
             if self.n_lens_params >= 4:
                 l.a, l.b, l.c = float(x[k]), float(x[k + 1]), float(x[k + 2]); k += 3
             if self.n_lens_params >= 6:
                 l.cx, l.cy = float(x[k]) * 1000.0, float(x[k + 1]) * 1000.0; k += 2
-
-    def _focal_vec(self) -> np.ndarray:
-        return np.array(
-            [self.lenses[self.images[i].lens_id].focal_px(*self.sizes[i]) for i in self.img_ids],
-            np.float64,
-        )
 
     # -- 잔차 ------------------------------------------------------
     def rays_for(self, img_id: int, pts: np.ndarray) -> np.ndarray:
@@ -348,22 +381,83 @@ class _Problem:
         w, h = self.sizes[img_id]
         return pixels_to_rays(pts, lens, w, h, rotation_matrix(p.yaw, p.pitch, p.roll))
 
+    def rays_and_metric(self, img_id: int, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """월드 단위광선 (N,3) 과 해당 실측 화소의 각도당 픽셀 밀도(px/rad)를 돌려준다.
+
+        직선 투영은 중심에서 멀수록 cos(theta) 만큼 배율이 커지므로, 단순 focal_px 를
+        곱하면 광각에서 화각을 176도까지 벌려 잔차를 0으로 만드는 퇴화 해가 생긴다.
+        국소 야코비안(방사·접선 배율 기하평균)으로 재면 양쪽 극단(3도, 176도) 모두 막힌다.
+        """
+        p = self.images[img_id]
+        lens = self.lenses[p.lens_id]
+        width, height = self.sizes[img_id]
+        norm = max(min(width, height) / 2.0, 1e-6)
+        f = lens.focal_px(width, height)
+
+        xm = pts[:, 0] - width / 2.0 + 0.5 - lens.cx
+        ym = pts[:, 1] - height / 2.0 + 0.5 - lens.cy
+        xm = xm + lens.shear_x * ym
+        ym = ym + lens.shear_y * xm
+
+        r_m = np.hypot(xm, ym) / norm
+        scale = distort_forward(r_m, lens.a, lens.b, lens.c)
+        d_poly = _poly_d(lens.a, lens.b, lens.c)
+        d_scale = ((4.0 * lens.a * r_m + 3.0 * lens.b) * r_m + 2.0 * lens.c) * r_m + d_poly
+        xi, yi = xm * scale, ym * scale
+
+        r = np.hypot(xi, yi)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            ux = np.where(r > 1e-12, xi / r, 0.0)
+            uy = np.where(r > 1e-12, yi / r, 0.0)
+
+        if lens.projection == "rectilinear":
+            rays = np.stack([xi, yi, np.full_like(xi, f)], axis=1)
+            rn = np.maximum(np.linalg.norm(rays, axis=1), 1e-12)
+            rays = rays / rn[:, None]
+            ideal_pp_rad = (rn ** 1.5) / np.sqrt(max(f, 1e-6))
+        elif lens.projection == "fisheye":
+            theta = r / f
+            rays = np.stack([ux * np.sin(theta), uy * np.sin(theta), np.cos(theta)], axis=1)
+            rays /= np.maximum(np.linalg.norm(rays, axis=1, keepdims=True), 1e-12)
+            ideal_pp_rad = np.full(len(pts), f, dtype=np.float64)
+        elif lens.projection == "stereographic":
+            theta = 2.0 * np.arctan2(r, 2.0 * f)
+            rays = np.stack([ux * np.sin(theta), uy * np.sin(theta), np.cos(theta)], axis=1)
+            rays /= np.maximum(np.linalg.norm(rays, axis=1, keepdims=True), 1e-12)
+            ideal_pp_rad = (r * r + 4.0 * f * f) / max(4.0 * f, 1e-6)
+        elif lens.projection == "orthographic":
+            s = np.clip(r / f, 0.0, 1.0)
+            cz = np.sqrt(np.maximum(1.0 - s * s, 1e-4))
+            rays = np.stack([ux * s, uy * s, cz], axis=1)
+            ideal_pp_rad = f / np.sqrt(cz)
+        else:
+            lon, lat = xi / f, yi / f
+            rays = np.stack([np.cos(lat) * np.sin(lon), np.sin(lat),
+                             np.cos(lat) * np.cos(lon)], axis=1)
+            rays /= np.maximum(np.linalg.norm(rays, axis=1, keepdims=True), 1e-12)
+            ideal_pp_rad = np.full(len(pts), f, dtype=np.float64)
+
+        dist_jac = np.sqrt(np.maximum(np.abs(scale), 0.25) * np.maximum(np.abs(d_scale), 0.25))
+        meas_pp_rad = ideal_pp_rad / dist_jac
+        rot = rotation_matrix(p.yaw, p.pitch, p.roll)
+        return rays @ rot.T, meas_pp_rad
+
     def residuals(self, x: np.ndarray) -> np.ndarray:
         self.unpack(x)
         out: list[np.ndarray] = []
-        f_vec = self._focal_vec()
 
         if self.pair_cps:
-            va = np.empty((len(self.pair_cps), 3))
-            vb = np.empty((len(self.pair_cps), 3))
+            n = len(self.pair_cps)
+            va = np.empty((n, 3))
+            vb = np.empty((n, 3))
+            sa = np.empty(n)
+            sb = np.empty(n)
             for img, idxs, pts in self._side_a:
-                va[idxs] = self.rays_for(img, pts)
+                va[idxs], sa[idxs] = self.rays_and_metric(img, pts)
             for img, idxs, pts in self._side_b:
-                vb[idxs] = self.rays_for(img, pts)
-            # 고정 f_ref 를 곱하면 열린 파노라마에서 화각을 3도로 줄여 잔차를 0으로 만드는
-            # 퇴화 해가 생긴다. 현재 렌즈 초점거리의 기하평균으로 스케일해 그 붕괴를 막는다.
-            f_pair = np.sqrt(f_vec[self._pair_a_slot] * f_vec[self._pair_b_slot])[:, None]
-            out.append(((va - vb) * f_pair * self._weights).ravel())
+                vb[idxs], sb[idxs] = self.rays_and_metric(img, pts)
+            s_pair = np.sqrt(sa * sb)[:, None]
+            out.append(((va - vb) * s_pair * self._weights).ravel())
 
         for c in self.line_cps:
             # 같은 이미지 안의 두 점이 수직(또는 수평)선 위에 있어야 한다는 조건
@@ -374,8 +468,17 @@ class _Problem:
                 d = np.arctan2(np.sin(lon[0] - lon[1]), np.cos(lon[0] - lon[1]))
             else:
                 d = lat[0] - lat[1]
-            fa = f_vec[self.img_slots[c.img_a]]
+            fa = self._f_init[self.img_slots[c.img_a]]
             out.append(np.array([d * fa * c.weight]))
+
+        if self.n_lens_params >= 4:
+            for li in self.lens_ids:
+                l = self.lenses[li]
+                r_id = self._r_grid * distort_forward(self._r_grid, l.a, l.b, l.c)
+                slope = np.diff(r_id) / self._dr_grid
+                # 반지름 매핑이 되접히지 않도록 단조성을 지키고, 고차항 (a, c) 폭주를 억제한다.
+                out.append(np.maximum(0.35 - slope, 0.0) * 500.0)
+                out.append(np.array([l.a * 25.0, l.b * 4.0, l.c * 25.0]))
 
         if not out:
             return np.zeros(1)
@@ -410,6 +513,14 @@ class _Problem:
             for col in set(cols):
                 S[row, col] = 1
             row += 1
+        if self.n_lens_params >= 4:
+            n_pen = len(self._dr_grid) + 3
+            for li in self.lens_ids:
+                cols = lens_cols(li)
+                for r in range(row, row + n_pen):
+                    for col in cols:
+                        S[r, col] = 1
+                row += n_pen
         return S
 
 
@@ -494,22 +605,31 @@ def optimize(cps, images: dict[int, ImageParams], lenses: dict[int, Lens],
 
 def point_errors(prob: _Problem) -> np.ndarray:
     """제어점별 잔차 크기(픽셀). UI 에서 나쁜 점을 골라낼 때 쓴다."""
-    f_vec = prob._focal_vec()
-    errs: list[float] = []
-    for c in prob.pair_cps:
-        va = prob.rays_for(c.img_a, np.array([[c.xa, c.ya]]))[0]
-        vb = prob.rays_for(c.img_b, np.array([[c.xb, c.yb]]))[0]
-        f_pair = float(np.sqrt(f_vec[prob.img_slots[c.img_a]] * f_vec[prob.img_slots[c.img_b]]))
-        errs.append(float(np.linalg.norm(va - vb) * f_pair))
-    for c in prob.line_cps:
-        v = prob.rays_for(c.img_a, np.array([[c.xa, c.ya], [c.xb, c.yb]]))
-        lon = np.arctan2(v[:, 0], v[:, 2])
-        lat = np.arcsin(np.clip(v[:, 1], -1, 1))
-        d = (np.arctan2(np.sin(lon[0] - lon[1]), np.cos(lon[0] - lon[1]))
-             if c.kind == "vertical" else lat[0] - lat[1])
-        fa = float(f_vec[prob.img_slots[c.img_a]])
-        errs.append(float(abs(d) * fa))
-    return np.array(errs)
+    parts: list[np.ndarray] = []
+    if prob.pair_cps:
+        n = len(prob.pair_cps)
+        va = np.empty((n, 3))
+        vb = np.empty((n, 3))
+        sa = np.empty(n)
+        sb = np.empty(n)
+        for img, idxs, pts in prob._side_a:
+            va[idxs], sa[idxs] = prob.rays_and_metric(img, pts)
+        for img, idxs, pts in prob._side_b:
+            vb[idxs], sb[idxs] = prob.rays_and_metric(img, pts)
+        s_pair = np.sqrt(sa * sb)[:, None]
+        parts.append(np.linalg.norm((va - vb) * s_pair, axis=1))
+    if prob.line_cps:
+        line_errs: list[float] = []
+        for c in prob.line_cps:
+            v = prob.rays_for(c.img_a, np.array([[c.xa, c.ya], [c.xb, c.yb]]))
+            lon = np.arctan2(v[:, 0], v[:, 2])
+            lat = np.arcsin(np.clip(v[:, 1], -1, 1))
+            d = (np.arctan2(np.sin(lon[0] - lon[1]), np.cos(lon[0] - lon[1]))
+                 if c.kind == "vertical" else lat[0] - lat[1])
+            fa = float(prob._f_init[prob.img_slots[c.img_a]])
+            line_errs.append(float(abs(d) * fa))
+        parts.append(np.array(line_errs))
+    return np.concatenate(parts) if parts else np.zeros(0)
 
 
 def straighten(images: dict[int, ImageParams]) -> dict[int, ImageParams]:

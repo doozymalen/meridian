@@ -524,14 +524,23 @@ def align(req: AlignReq):
             users = [i for i in ids if p.params[i].lens_id == lid]
             if not users:
                 continue
-            if trusted:
-                lens.fov = p.images[users[0]].fov_hint
-            elif f_ref > 0 and p.images[users[0]].width > 0:
-                # EXIF 화각을 못 믿을 때는 초기 추정 초점거리와 렌즈 화각을 맞춰 둔다.
-                lens.fov = float(np.clip(
-                    np.degrees(2.0 * np.arctan(p.images[users[0]].width / (2.0 * f_ref))),
-                    10.0, 170.0,
+            w_u = p.images[users[0]].width
+            fov_ref = (
+                float(np.clip(
+                    np.degrees(2.0 * np.arctan(w_u / (2.0 * f_ref))),
+                    10.0, 165.0,
                 ))
+                if f_ref > 0 and w_u > 0
+                else float(lens.fov)
+            )
+            hint = p.images[users[0]].fov_hint
+            hint_f = (w_u / (2.0 * float(np.tan(np.radians(np.clip(hint, 5.0, 170.0)) / 2.0)))
+                      if w_u > 0 else 0.0)
+            if trusted and f_ref > 0 and hint_f > 0 and max(hint_f / f_ref, f_ref / hint_f) <= 2.2:
+                lens.fov = hint
+            else:
+                # EXIF 화각이 없거나 리사이즈로 어긋났으면 초기 추정 초점거리와 맞춘다.
+                lens.fov = fov_ref
 
         progress("solve", 0.86, "번들 조정 — 자세 + 화각")
         r = opt.optimize(cps, init, work_lenses, p.sizes(), opt.MODE_POSITION_FOV, p.anchor)

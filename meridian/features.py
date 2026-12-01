@@ -346,9 +346,16 @@ def verify_pair(fa: FeatureSet, fb: FeatureSet, matches: list[tuple[int, int]],
 
     H, mask = cv2.findHomography(pa, pb, cv2.USAC_MAGSAC, reproj_thresh,
                                  maxIters=8000, confidence=0.9995)
-    if H is None or mask is None or abs(float(np.linalg.det(H))) < 1e-8:
+    if H is None or mask is None:
         return []
     inl = mask.ravel().astype(bool)
+    w_out = H[2, 0] * pa[:, 0] + H[2, 1] * pa[:, 1] + H[2, 2]
+    if inl.any() and float(np.median(w_out[inl])) < 0:
+        H = -H
+        w_out = -w_out
+    if float(np.linalg.det(H)) <= 1e-8:
+        return []
+    inl = inl & (w_out > 1e-6)
     n_in, n_f = int(inl.sum()), len(matches)
     if n_in < max(min_inliers, 12) or (n_in < 20 and n_in < 0.08 * n_f):
         return []
