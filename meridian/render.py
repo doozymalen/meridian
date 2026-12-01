@@ -209,20 +209,26 @@ def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
         match_low_frequency(patches, canvas, strength=project.settings.low_freq,
                             wrap_width=lay.full_w if pad else 0)
 
+    blend_orig_masks: list[np.ndarray] | None = None
     if project.settings.seam != "none" and len(patches) > 1:
         if progress:
             progress("seam", 0.7, "이음선 찾는 중…")
         orig_masks = [p.mask.copy() for p in patches]
+        blend_orig_masks = orig_masks
         wrap_w = lay.full_w if pad else 0
         if project.settings.seam in ("dp_color_grad", "graphcut"):
             # 넉넉한 겹침 회랑을 남겨 DP/GraphCut 이 바닥 타일·건물 경계를 피해
             # 최적의 이음선을 고르게 하고, 그 주변의 시차 어긋남을 미세 정렬로 메운 뒤
-            # 정렬된 좁은 띠 안에서 이음선을 한 번 더 다듬는다.
+            # 실제로 정렬된 이음선 띠 안에서 이음선을 한 번 더 다듬는다.
+            eq_spec = ((lay.full_h / 2.0, lay.full_w / np.radians(lay.hfov))
+                       if (lay.projection == "equirect" and lay.full_w > 0 and lay.hfov > 0)
+                       else None)
             distance_partition(patches, canvas, wrap_width=wrap_w, corridor=0.45)
             find_seams(patches, project.settings.seam, work_scale=0.5,
                        canvas=canvas, wrap_width=wrap_w, orig_masks=orig_masks)
             seam_warps = compute_seam_warps(patches, orig_masks, canvas,
-                                            wrap_width=wrap_w)
+                                            wrap_width=wrap_w,
+                                            equirect_lat_spec=eq_spec)
             if seam_warps:
                 for p, om in zip(patches, orig_masks):
                     sw = seam_warps.get(p.image_id)
@@ -233,7 +239,8 @@ def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
                 refine_seams_around_warped(patches, orig_masks,
                                            project.settings.seam,
                                            work_scale=0.5, canvas=canvas,
-                                           wrap_width=wrap_w)
+                                           wrap_width=wrap_w,
+                                           seam_warps=seam_warps)
         else:
             distance_partition(patches, canvas, wrap_width=wrap_w, corridor=0.0)
         if project.settings.blender == "feather":
@@ -243,7 +250,9 @@ def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
     if progress:
         progress("blend", 0.9, "합성 중…")
     out, out_mask = blend(patches, canvas,
-                   mode=project.settings.blender, num_bands=project.settings.num_bands)
+                          mode=project.settings.blender,
+                          num_bands=project.settings.num_bands,
+                          orig_masks=blend_orig_masks)
 
     if outlines:
         out = _draw_seams(out, patches, outlines, lay, x_shift=pad)
@@ -440,13 +449,17 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
         g_orig_masks = [p.mask.copy() for p in gpatches]
         g_wrap_w = guide_lay.full_w if guide_pad else 0
         if s.seam in ("dp_color_grad", "graphcut"):
+            g_eq_spec = ((guide_lay.full_h / 2.0, guide_lay.full_w / np.radians(guide_lay.hfov))
+                         if (guide_lay.projection == "equirect" and guide_lay.full_w > 0 and guide_lay.hfov > 0)
+                         else None)
             distance_partition(gpatches, guide_canvas,
                                wrap_width=g_wrap_w, corridor=0.45)
             find_seams(gpatches, s.seam, work_scale=1.0,
                        canvas=guide_canvas, wrap_width=g_wrap_w,
                        orig_masks=g_orig_masks)
             seam_warps = compute_seam_warps(gpatches, g_orig_masks,
-                                            guide_canvas, wrap_width=g_wrap_w)
+                                            guide_canvas, wrap_width=g_wrap_w,
+                                            equirect_lat_spec=g_eq_spec)
             if seam_warps:
                 for p, om in zip(gpatches, g_orig_masks):
                     sw = seam_warps.get(p.image_id)
@@ -456,7 +469,8 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
                                                   interp=cv2.INTER_LINEAR)
                 refine_seams_around_warped(gpatches, g_orig_masks, s.seam,
                                            work_scale=1.0, canvas=guide_canvas,
-                                           wrap_width=g_wrap_w)
+                                           wrap_width=g_wrap_w,
+                                           seam_warps=seam_warps)
         else:
             distance_partition(gpatches, guide_canvas,
                                wrap_width=g_wrap_w, corridor=0.0)
@@ -616,7 +630,8 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
             if s.blender == "feather" and len(patches) > 1:
                 dilate_feather_overlap(patches, orig_masks, radius=10)
         tile_img, tile_mask = blend(patches, (ex0, ey0, ew, eh),
-                                    mode=s.blender, num_bands=s.num_bands)
+                                    mode=s.blender, num_bands=s.num_bands,
+                                    orig_masks=orig_masks)
         # 가운데 영역만 캔버스에 쓴다 — 타일끼리 겹치지 않아 잠글 필요가 없다
         cx, cy = tx0 - ex0, ty0 - ey0
         crop = tile_img[cy:cy + th, cx:cx + tw]
