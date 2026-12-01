@@ -543,21 +543,26 @@ def align(req: AlignReq):
                 lens.fov = fov_ref
 
         progress("solve", 0.86, "번들 조정 — 자세 + 화각")
-        r = opt.optimize(cps, init, work_lenses, p.sizes(), opt.MODE_POSITION_FOV, p.anchor)
+        anchor_use = p.anchor
+        if groups and len(groups[0]) >= 2 and (anchor_use is None or anchor_use not in groups[0]):
+            anchor_use = groups[0][0]
+        r = opt.optimize(cps, init, work_lenses, p.sizes(), opt.MODE_POSITION_FOV, anchor_use)
         if req.mode in (opt.MODE_FULL, opt.MODE_EVERYTHING):
             progress("solve", 0.95, "번들 조정 — 렌즈 왜곡 포함")
-            r = opt.optimize(cps, r.images, r.lenses, p.sizes(), req.mode, p.anchor)
+            r = opt.optimize(cps, r.images, r.lenses, p.sizes(), req.mode, anchor_use)
 
         with LOCK:
+            if anchor_use is not None:
+                p.anchor = anchor_use
             p.params.update(r.images)
             p.lenses.update(r.lenses)
-            if req.straighten:
-                p.params.update(opt.straighten(p.active_params()))
             for c, e in zip(r.points, r.per_point):
                 c.error = float(e)
             p.optimized = True
             p.last_rms = r.rms
-            p.layout = compute_layout(p.active_params(), p.lenses, p.sizes(),
+            if req.straighten:
+                p.params.update(opt.straighten(p.aligned_params()))
+            p.layout = compute_layout(p.aligned_params(), p.lenses, p.sizes(),
                                       p.settings.projection)
             # 다시 정렬하면 사진이 덮는 범위가 달라진다. 화각은 처음 그릴 때 새로 맞춘다.
             p.settings.hfov = p.settings.vfov = 0.0

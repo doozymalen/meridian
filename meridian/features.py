@@ -158,32 +158,19 @@ def _remove_self_ambiguous(pts: np.ndarray, desc: np.ndarray,
     idx, dist = index.knnSearch(desc, k, params=dict(checks=32))
     dist = np.sqrt(np.maximum(dist, 0.0))
 
-    keep = np.ones(n, dtype=bool)
-    for q in range(n):
-        # idx[q,0]은 자기 자신이므로 idx[q,1]이 실제 1-NN
-        if k < 3:
-            continue
-        d1 = dist[q, 1]  # 가장 가까운 다른 점
-        d2 = dist[q, 2]  # 두 번째로 가까운 점
-
-        if d2 < 1e-9:
-            # 2-NN도 거의 같은 디스크립터 → 확실히 반복 패턴
-            keep[q] = False
-            continue
-
-        ratio = d1 / d2
-        # 비율이 높으면 1-NN과 2-NN이 비슷하게 가깝다는 뜻
-        # → 이 특징점과 닮은 점이 여럿 있다 → 모호하다
-        if ratio > ratio_thresh:
-            # 물리적으로 가까운 건 같은 물체의 경계이므로 괜찮다
-            nn_idx = int(idx[q, 1])
-            if nn_idx < 0 or nn_idx >= n:
-                continue
-            spatial_dist = float(np.linalg.norm(pts[q] - pts[nn_idx]))
-            if spatial_dist > min_dist:
-                keep[q] = False
-
-    return pts[keep], desc[keep]
+    if k < 3:
+        return pts, desc
+    d1 = dist[:, 1]
+    d2 = dist[:, 2]
+    nn_idx = idx[:, 1]
+    valid_nn = (nn_idx >= 0) & (nn_idx < n)
+    zero_d2 = d2 < 1e-9
+    ratio = d1 / np.maximum(d2, 1e-12)
+    spatial = np.zeros(n, dtype=np.float32)
+    if valid_nn.any():
+        spatial[valid_nn] = np.linalg.norm(pts[valid_nn] - pts[nn_idx[valid_nn]], axis=1)
+    ambiguous = zero_d2 | ((ratio > ratio_thresh) & valid_nn & (spatial > min_dist))
+    return pts[~ambiguous], desc[~ambiguous]
 
 
 # ---------------------------------------------------------------- 후보 쌍 찾기
@@ -330,13 +317,14 @@ def candidate_pairs(sets: list[FeatureSet], neighbors: int = 12,
 # ---------------------------------------------------------------- 기하 검증
 
 def verify_pair(fa: FeatureSet, fb: FeatureSet, matches: list[tuple[int, int]],
-                reproj_thresh: float = 8.0, min_inliers: int = 8,
+                reproj_thresh: float = 8.0, min_inliers: int = 12,
                 max_points: int = 40) -> list[ControlPoint]:
     """RANSAC 호모그래피로 매칭을 검증하고 제어점으로 만든다.
 
     렌즈 방사 왜곡이 있는 광각 사진은 평면 호모그래피에서 가장자리가 수 픽셀씩
-    휘므로, 임계값을 6px 로 넉넉히 두어야 번들 조정이 왜곡 계수를 풀 수 있는
-    모서리 제어점까지 살아남는다.
+    휘므로, 임계값을 넉넉히 두어야 번들 조정이 왜곡 계수를 풀 수 있는
+    모서리 제어점까지 살아남는다. 소수 인라이어(min_inliers < 12)를 허용할 때는
+    기하 분포·야코비안 조건수로 허위 매칭을 엄격히 걸러낸다.
     """
     if len(matches) < min_inliers:
         return []
@@ -357,10 +345,29 @@ def verify_pair(fa: FeatureSet, fb: FeatureSet, matches: list[tuple[int, int]],
         return []
     inl = inl & (w_out > 1e-6)
     n_in, n_f = int(inl.sum()), len(matches)
-    if n_in < max(min_inliers, 12) or (n_in < 20 and n_in < 0.08 * n_f):
+    if n_in < min_inliers or (n_in < 20 and n_in < 0.08 * n_f):
         return []
 
-    pa, pb = pa[inl], pb[inl]
+    pa_in, pb_in = pa[inl], pb[inl]
+    if n_in < 12:
+        if (min(float(np.ptp(pa_in[:, 0])), float(np.ptp(pa_in[:, 1]))) < 20.0
+                or min(float(np.ptp(pb_in[:, 0])), float(np.ptp(pb_in[:, 1]))) < 20.0):
+            return []
+        c = pa_in.mean(axis=0).astype(np.float64)
+        probes = np.array([c, c + [1.0, 0.0], c + [0.0, 1.0]], np.float64)
+        hom = H @ np.vstack([probes.T, np.ones(3, np.float64)])
+        if np.any(np.abs(hom[2]) < 1e-6):
+            return []
+        proj = (hom[:2] / hom[2:3]).T
+        J = np.column_stack([proj[1] - proj[0], proj[2] - proj[0]])
+        sv = np.linalg.svd(J, compute_uv=False)
+        if (not np.isfinite(sv).all()
+                or sv[1] < 0.25 or sv[1] > 4.0
+                or sv[0] < 0.25 or sv[0] > 4.0
+                or sv[0] / max(sv[1], 1e-9) > 4.5):
+            return []
+
+    pa, pb = pa_in, pb_in
     if len(pa) > max_points:
         pa, pb = _spatial_thin(pa, pb, fa.size, max_points)
 
@@ -475,14 +482,51 @@ def _ncc_refine(img_a: np.ndarray, img_b: np.ndarray,
     return float(best_x - xb), float(best_y - yb), float(max_val)
 
 
+def _detect_low_contrast(image: np.ndarray, image_id: int, scale: float) -> FeatureSet:
+    """천정 구름·연한 하늘처럼 대비가 약해 일반 SIFT 로 끊긴 이미지를 위해 CLAHE 후 재검출한다."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    enh = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
+    sift = cv2.SIFT_create(nfeatures=4000, contrastThreshold=0.004, edgeThreshold=24)
+    kps, desc = sift.detectAndCompute(enh, None)
+    if desc is None or len(kps) == 0:
+        return FeatureSet(image_id, np.zeros((0, 2), np.float32),
+                          np.zeros((0, 128), np.float32), scale, (gray.shape[1], gray.shape[0]))
+    pts = np.array([k.pt for k in kps], dtype=np.float32)
+    desc = np.asarray(desc, dtype=np.float32)
+    desc /= np.maximum(desc.sum(axis=1, keepdims=True), 1e-7)
+    desc = np.sqrt(desc)
+    return FeatureSet(image_id, pts, desc, scale, (gray.shape[1], gray.shape[0]))
+
+
+def _match_pair_bf(da: np.ndarray, db: np.ndarray, ratio: float = 0.86) -> list[tuple[int, int]]:
+    """정확한 상호 최근접 k=2 Lowe 비율 검증(BFMatcher)으로 약한 천정 다리 쌍을 놓치지 않는다."""
+    if len(da) < 2 or len(db) < 2:
+        return []
+    bf = cv2.BFMatcher(cv2.NORM_L2)
+    ab = bf.knnMatch(da, db, k=2)
+    ba = bf.knnMatch(db, da, k=2)
+    best_b: dict[int, int] = {}
+    for pair in ab:
+        if len(pair) == 2 and pair[0].distance < ratio * pair[1].distance:
+            best_b[pair[0].queryIdx] = pair[0].trainIdx
+    best_a: dict[int, int] = {}
+    for pair in ba:
+        if len(pair) == 2 and pair[0].distance < ratio * pair[1].distance:
+            best_a[pair[0].queryIdx] = pair[0].trainIdx
+    return [(qi, ti) for qi, ti in best_b.items() if best_a.get(ti) == qi]
+
+
 def _bridge_disconnected(sets: list[FeatureSet], tested: set[tuple[int, int]],
-                         cps: list[ControlPoint]) -> tuple[list[ControlPoint], int]:
+                         cps: list[ControlPoint],
+                         proxies: dict[int, np.ndarray] | None = None,
+                         scales: dict[int, float] | None = None) -> tuple[list[ControlPoint], int]:
     """끊어진 그룹이나 고립된 사진이 있으면 그룹 간 다리 쌍을 직접 매칭해 잇는다."""
     usable = [s for s in sets if len(s.descriptors) >= 8]
-    if len(usable) < 2:
+    all_ids = [s.image_id for s in sets]
+    if len(all_ids) < 2:
         return [], 0
     by_id = {s.image_id: s for s in usable}
-    adj: dict[int, set[int]] = {s.image_id: set() for s in usable}
+    adj: dict[int, set[int]] = {i: set() for i in all_ids}
     for c in cps:
         if c.img_a in adj and c.img_b in adj and c.img_a != c.img_b:
             adj[c.img_a].add(c.img_b)
@@ -511,35 +555,51 @@ def _bridge_disconnected(sets: list[FeatureSet], tested: set[tuple[int, int]],
     if len(comps) <= 1:
         return [], 0
 
-    trees = {s.image_id: cv2.flann_Index(np.ascontiguousarray(s.descriptors, np.float32),
-                                         dict(algorithm=1, trees=4)) for s in usable}
-    locks = {s.image_id: threading.Lock() for s in usable}
     extra: list[ControlPoint] = []
     extra_pairs = 0
-    # 가장 큰 덩어리와 나머지 덩어리들 사이의 미시험 쌍을 직접 맞춰 본다.
-    comp_id: dict[int, int] = {}
-    for cid, comp in enumerate(comps):
-        for img in comp:
-            comp_id[img] = cid
-    candidates: list[tuple[int, int]] = []
-    ids_u = sorted(by_id)
-    for idx_a, a in enumerate(ids_u):
-        for b in ids_u[idx_a + 1:]:
-            if comp_id[a] != comp_id[b] and (a, b) not in tested:
-                candidates.append((a, b))
 
-    for a, b in candidates[:80]:
-        fa, fb = by_id[a], by_id[b]
-        m = _match_pair_flann(np.ascontiguousarray(fa.descriptors, np.float32),
-                              trees[b], locks[b],
-                              np.ascontiguousarray(fb.descriptors, np.float32),
-                              trees[a], locks[a], ratio=0.85)
-        found = verify_pair(fa, fb, m, reproj_thresh=8.0, min_inliers=8)
-        if found:
-            extra.extend(found)
-            extra_pairs += 1
-            adj[a].add(b)
-            adj[b].add(a)
+    def try_bridge_with(feat_map: dict[int, FeatureSet], cur_comps: list[list[int]]) -> None:
+        nonlocal extra_pairs
+        main = cur_comps[0]
+        others = [i for comp in cur_comps[1:] for i in comp]
+        candidates: list[tuple[int, int]] = []
+        for a in others:
+            if a not in feat_map:
+                continue
+            for b in main:
+                if b in feat_map:
+                    candidates.append((a, b))
+        for a, b in candidates[:120]:
+            fa, fb = feat_map[a], feat_map[b]
+            m = _match_pair_bf(fa.descriptors, fb.descriptors, ratio=0.86)
+            found = verify_pair(fa, fb, m, reproj_thresh=12.0, min_inliers=6)
+            if found:
+                extra.extend(found)
+                extra_pairs += 1
+                adj[a].add(b)
+                adj[b].add(a)
+
+    # 1차: 기존 디스크립터로도 기시험 여부와 무관하게 정확한 BFMatcher + min_inliers=6 으로 재시도
+    try_bridge_with(by_id, comps)
+    comps = components()
+    if len(comps) <= 1 or not proxies:
+        return extra, extra_pairs
+
+    # 2차: 여전히 고립된 사진(구름 많은 천정 하늘 등)이 있으면 CLAHE + 고감도 SIFT 로 다시 검출해 연결
+    main_ids = [i for i in comps[0] if i in proxies]
+    other_ids = [i for comp in comps[1:] for i in comp if i in proxies]
+    need_lc = sorted(set(main_ids + other_ids))
+    if not need_lc:
+        return extra, extra_pairs
+    sc_map = scales or {}
+    lc_workers = max(1, min(len(need_lc), os.cpu_count() or 4))
+    with ThreadPoolExecutor(max_workers=lc_workers) as pool:
+        lc_sets = list(pool.map(
+            lambda img_id: _detect_low_contrast(proxies[img_id], img_id, sc_map.get(img_id, 1.0)),
+            need_lc,
+        ))
+    lc_map = {s.image_id: s for s in lc_sets if len(s.descriptors) >= 6}
+    try_bridge_with(lc_map, comps)
     return extra, extra_pairs
 
 
@@ -604,8 +664,9 @@ def find_control_points(proxies: dict[int, np.ndarray], scales: dict[int, float]
                 note("verify", verified_count / len(pairs),
                      f"쌍 검증 {verified_count}/{len(pairs)} — 제어점 {len(cps)}개")
 
-    # 끊어진 그룹이 남아 있으면 그룹 간 다리 쌍을 추가로 시험해 잇는다
-    extra_cps, extra_kept = _bridge_disconnected(sets, set(pairs), cps)
+    # 끊어진 그룹이 남아 있으면 그룹 간 다리 쌍(저대비 천정 포함)을 추가로 시험해 잇는다
+    extra_cps, extra_kept = _bridge_disconnected(sets, set(pairs), cps,
+                                                 proxies=proxies, scales=scales)
     if extra_cps:
         cps.extend(extra_cps)
         stats["pairs_kept"] += extra_kept

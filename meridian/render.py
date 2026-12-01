@@ -108,10 +108,11 @@ def ensure_fov(project: Project, center: tuple[float, ...] | None = None) -> tup
     s = project.settings
     if s.hfov > 0 and s.vfov > 0:
         return s.hfov, s.vfov
+    ap = project.aligned_params()
     if center is None:
         center = (project.layout.center if project.layout
-                  else auto_center(project.active_params(), project.lenses, project.sizes()))
-    s.hfov, s.vfov = fit_fov(project.active_params(), project.lenses, project.sizes(),
+                  else auto_center(ap, project.lenses, project.sizes()))
+    s.hfov, s.vfov = fit_fov(ap, project.lenses, project.sizes(),
                              s.projection, center)
     return s.hfov, s.vfov
 
@@ -120,12 +121,13 @@ def _layout_for(project: Project, max_dim: int | None = None,
                 center: tuple[float, ...] | None = None,
                 fov: tuple[float, float] | None = None) -> PanoLayout:
     s = project.settings
+    ap = project.aligned_params()
     if center is None and project.layout:
         center = project.layout.center
     if center is None:
-        center = auto_center(project.active_params(), project.lenses, project.sizes())
+        center = auto_center(ap, project.lenses, project.sizes())
     return compute_layout(
-        project.active_params(), project.lenses, project.sizes(),
+        ap, project.lenses, project.sizes(),
         projection=s.projection,
         center=center,
         max_dim=max_dim or (s.max_dim or None),
@@ -143,7 +145,7 @@ def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
                    progress=None) -> tuple[np.ndarray, PanoLayout, list[float]]:
     """프록시로 빠르게 합성한다. UI 가 계속 부르는 경로라 속도가 우선이다."""
     lay = layout or _layout_for(project, max_dim=max_dim)
-    ids = [i for i in project.active_ids if i in project.params]
+    ids = project.aligned_ids()
     if not ids:
         return np.zeros((10, 10, 3), np.uint8), lay, []
 
@@ -223,24 +225,30 @@ def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
             eq_spec = ((lay.full_h / 2.0, lay.full_w / np.radians(lay.hfov))
                        if (lay.projection == "equirect" and lay.full_w > 0 and lay.hfov > 0)
                        else None)
+            seam_scale = float(np.clip(640.0 / max(canvas[2], canvas[3], 1), 0.25, 0.5))
             distance_partition(patches, canvas, wrap_width=wrap_w, corridor=0.45)
-            find_seams(patches, project.settings.seam, work_scale=0.5,
+            find_seams(patches, project.settings.seam, work_scale=seam_scale,
                        canvas=canvas, wrap_width=wrap_w, orig_masks=orig_masks)
             seam_warps = compute_seam_warps(patches, orig_masks, canvas,
                                             wrap_width=wrap_w,
-                                            equirect_lat_spec=eq_spec)
+                                            work_max_dim=640,
+                                            equirect_lat_spec=eq_spec,
+                                            two_pass=False)
             if seam_warps:
+                max_sw_disp = 0.0
                 for p, om in zip(patches, orig_masks):
                     sw = seam_warps.get(p.image_id)
                     if sw is not None:
+                        max_sw_disp = max(max_sw_disp, float(np.hypot(sw.dx, sw.dy).max()))
                         p.image = apply_seam_warp(p.image, om, p.corner, sw,
                                                   coord_scale=1.0,
                                                   interp=cv2.INTER_LINEAR)
-                refine_seams_around_warped(patches, orig_masks,
-                                           project.settings.seam,
-                                           work_scale=0.5, canvas=canvas,
-                                           wrap_width=wrap_w,
-                                           seam_warps=seam_warps)
+                if max_sw_disp >= 4.0:
+                    refine_seams_around_warped(patches, orig_masks,
+                                               project.settings.seam,
+                                               work_scale=seam_scale, canvas=canvas,
+                                               wrap_width=wrap_w,
+                                               seam_warps=seam_warps)
         else:
             distance_partition(patches, canvas, wrap_width=wrap_w, corridor=0.0)
         if project.settings.blender == "feather":
@@ -389,7 +397,7 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
     t0 = time.time()
     s = project.settings
     lay = _layout_for(project)
-    ids = [i for i in project.active_ids if i in project.params]
+    ids = project.aligned_ids()
     if not ids:
         raise ValueError("활성화된 이미지가 없습니다")
 
@@ -452,25 +460,31 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
             g_eq_spec = ((guide_lay.full_h / 2.0, guide_lay.full_w / np.radians(guide_lay.hfov))
                          if (guide_lay.projection == "equirect" and guide_lay.full_w > 0 and guide_lay.hfov > 0)
                          else None)
+            g_seam_scale = float(np.clip(640.0 / max(guide_canvas[2], guide_canvas[3], 1), 0.25, 0.45))
             distance_partition(gpatches, guide_canvas,
                                wrap_width=g_wrap_w, corridor=0.45)
-            find_seams(gpatches, s.seam, work_scale=1.0,
+            find_seams(gpatches, s.seam, work_scale=g_seam_scale,
                        canvas=guide_canvas, wrap_width=g_wrap_w,
                        orig_masks=g_orig_masks)
             seam_warps = compute_seam_warps(gpatches, g_orig_masks,
                                             guide_canvas, wrap_width=g_wrap_w,
-                                            equirect_lat_spec=g_eq_spec)
+                                            work_max_dim=760,
+                                            equirect_lat_spec=g_eq_spec,
+                                            two_pass=True)
             if seam_warps:
+                max_sw_disp = 0.0
                 for p, om in zip(gpatches, g_orig_masks):
                     sw = seam_warps.get(p.image_id)
                     if sw is not None:
+                        max_sw_disp = max(max_sw_disp, float(np.hypot(sw.dx, sw.dy).max()))
                         p.image = apply_seam_warp(p.image, om, p.corner, sw,
                                                   coord_scale=1.0,
                                                   interp=cv2.INTER_LINEAR)
-                refine_seams_around_warped(gpatches, g_orig_masks, s.seam,
-                                           work_scale=1.0, canvas=guide_canvas,
-                                           wrap_width=g_wrap_w,
-                                           seam_warps=seam_warps)
+                if max_sw_disp >= 2.5:
+                    refine_seams_around_warped(gpatches, g_orig_masks, s.seam,
+                                               work_scale=g_seam_scale, canvas=guide_canvas,
+                                               wrap_width=g_wrap_w,
+                                               seam_warps=seam_warps)
         else:
             distance_partition(gpatches, guide_canvas,
                                wrap_width=g_wrap_w, corridor=0.0)

@@ -137,6 +137,22 @@ class Project:
     def active_params(self) -> dict[int, ImageParams]:
         return {i: self.params[i] for i in self.active_ids if i in self.params}
 
+    def aligned_ids(self) -> list[int]:
+        """렌더에 참여할 정렬된 이미지 목록.
+
+        자동 정렬 뒤에도 제어점이 이어지지 않은 고립 사진은 자세가 (0, 0, 0) 에
+        놓여 파노라마 정중앙을 덮어버리므로 주 그룹에 속한 사진만 합성한다.
+        """
+        active = [i for i in self.active_ids if i in self.params]
+        if self.optimized and len(active) > 1 and self.control_points:
+            groups = self.cp_stats()["groups"]
+            if len(groups) > 1 and len(groups[0]) >= 2:
+                return [i for i in groups[0] if i in self.params]
+        return active
+
+    def aligned_params(self) -> dict[int, ImageParams]:
+        return {i: self.params[i] for i in self.aligned_ids()}
+
     def refresh_exif(self) -> int:
         """EXIF 를 못 읽은 채 등록된 사진을 다시 읽는다. 고친 장수를 돌려준다.
 

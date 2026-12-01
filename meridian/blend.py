@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import cv2
@@ -618,16 +620,16 @@ def dilate_feather_overlap(patches: list[Patch], orig_masks: list[np.ndarray],
         p.mask = ((dil > 0) & (om > 0)).astype(np.uint8) * 255
 
 
-def _directional_pullback(mask_f: np.ndarray, fx: np.ndarray,
-                          fy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """변위가 실제로 마스크 밖으로 나가는 방향/위치만 연속 이분 탐색으로 당겨 접힘 없이 경계를 보존한다."""
+def _directional_pullback_scale(mask_f: np.ndarray, fx: np.ndarray,
+                                fy: np.ndarray) -> np.ndarray:
+    """변위가 마스크 밖으로 나가는 위치의 연속 이분 탐색 축소 비율(0..1)을 구한다."""
     h, w = mask_f.shape[:2]
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     inside = cv2.remap(mask_f, xx + fx, yy + fy,
                        cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
     bad = inside < 0.95
     if not bad.any():
-        return fx, fy
+        return np.ones((h, w), np.float32)
     lo = np.where(bad, 0.0, 1.0).astype(np.float32)
     hi = np.ones((h, w), np.float32)
     for _ in range(6):
@@ -637,7 +639,13 @@ def _directional_pullback(mask_f: np.ndarray, fx: np.ndarray,
         ok = in_m >= 0.95
         lo = np.where(bad & ok, mid, lo)
         hi = np.where(bad & (~ok), mid, hi)
-    scale = np.minimum(lo, cv2.GaussianBlur(lo, (5, 5), 0))
+    return np.minimum(lo, cv2.GaussianBlur(lo, (5, 5), 0))
+
+
+def _directional_pullback(mask_f: np.ndarray, fx: np.ndarray,
+                          fy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """변위가 실제로 마스크 밖으로 나가는 방향/위치만 연속 이분 탐색으로 당겨 접힘 없이 경계를 보존한다."""
+    scale = _directional_pullback_scale(mask_f, fx, fy)
     return fx * scale, fy * scale
 
 
@@ -742,7 +750,7 @@ def _enforce_smooth_warp(fx: np.ndarray, fy: np.ndarray) -> tuple[np.ndarray, np
 
 def _compute_warp_pass(patches: list[Patch], orig_masks: list[np.ndarray],
                        canvas: tuple[int, int, int, int],
-                       use_sift: bool = True, work_max_dim: int = 1000,
+                       use_sift: bool = True, work_max_dim: int = 720,
                        max_shift_frac: float = 0.11,
                        band_frac: float = 0.22,
                        equirect_lat_spec: tuple[float, float] | None = None
@@ -755,16 +763,8 @@ def _compute_warp_pass(patches: list[Patch], orig_masks: list[np.ndarray],
     band_px = float(np.clip(min(sw, sh) * band_frac, 50.0 if use_sift else 36.0, 180.0))
     polar_row = _polar_weights_1d(sh, y0, ch, equirect_lat_spec)
 
-    s_norms: list[np.ndarray] = []
-    s_bgrs: list[np.ndarray] = []
-    s_origs: list[np.ndarray] = []
-    s_boxes: list[tuple[int, int, int, int]] = []
-    s_kpts: list[np.ndarray] = []
-    s_desc: list[np.ndarray | None] = []
-    owner = np.full((sh, sw), -1, np.int32)
-    sift = cv2.SIFT_create(1200) if use_sift else None
-
-    for k, (p, om) in enumerate(zip(patches, orig_masks)):
+    def _prep_patch(k_p_om):
+        k, p, om = k_p_om
         ph, pw = p.mask.shape[:2]
         nw, nh = max(1, round(pw * scale)), max(1, round(ph * scale))
         dx = int(round((p.corner[0] - x0) * scale))
@@ -777,17 +777,30 @@ def _compute_warp_pass(patches: list[Patch], orig_masks: list[np.ndarray],
         sm_s = cv2.resize(p.mask, (nw, nh), interpolation=cv2.INTER_NEAREST) > 0
         gray_s = cv2.cvtColor(im_bgr, cv2.COLOR_BGR2GRAY)
         norm_s = _local_norm_gray(gray_s, om_s.astype(np.uint8) * 255, sigma=16.0)
-        if sift is not None:
-            kp, des = sift.detectAndCompute(norm_s, om_s.astype(np.uint8) * 255)
+        if use_sift:
+            sift_local = cv2.SIFT_create(700)
+            kp, des = sift_local.detectAndCompute(norm_s, om_s.astype(np.uint8) * 255)
             pts_kp = np.float32([pt.pt for pt in kp]) if kp else np.zeros((0, 2), np.float32)
         else:
             pts_kp, des = np.zeros((0, 2), np.float32), None
-        s_norms.append(norm_s)
-        s_bgrs.append(im_bgr.astype(np.float32))
-        s_origs.append(om_s)
-        s_boxes.append((dx, dy, nw, nh))
-        s_kpts.append(pts_kp)
-        s_desc.append(des)
+        return norm_s, im_bgr.astype(np.float32), om_s, sm_s, (dx, dy, nw, nh), pts_kp, des
+
+    items_prep = [(k, p, om) for k, (p, om) in enumerate(zip(patches, orig_masks))]
+    if len(items_prep) >= 4:
+        prep_workers = min(len(items_prep), max(1, (os.cpu_count() or 4) - 1))
+        with ThreadPoolExecutor(max_workers=prep_workers) as pool:
+            prepped = list(pool.map(_prep_patch, items_prep))
+    else:
+        prepped = [_prep_patch(it) for it in items_prep]
+
+    s_norms = [x[0] for x in prepped]
+    s_bgrs = [x[1] for x in prepped]
+    s_origs = [x[2] for x in prepped]
+    s_boxes = [x[4] for x in prepped]
+    s_kpts = [x[5] for x in prepped]
+    s_desc = [x[6] for x in prepped]
+    owner = np.full((sh, sw), -1, np.int32)
+    for k, (_, _, _, sm_s, (dx, dy, nw, nh), _, _) in enumerate(prepped):
         sx0, sy0 = max(0, -dx), max(0, -dy)
         dx0, dy0 = max(0, dx), max(0, dy)
         rw = min(nw - sx0, sw - dx0)
@@ -818,39 +831,14 @@ def _compute_warp_pass(patches: list[Patch], orig_masks: list[np.ndarray],
     acc_w = [np.zeros((b[3], b[2]), np.float32) for b in s_boxes]
     seam_bin = [np.zeros((b[3], b[2]), np.uint8) for b in s_boxes]
 
-    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
-    try:
-        dis.setFinestScale(1)
-        dis.setVariationalRefinementIterations(5)
-    except AttributeError:
-        pass
-    bf = cv2.BFMatcher(cv2.NORM_L2) if use_sift else None
     pad_roi = int(np.ceil(max_shift * 1.3)) + 20
     strip_kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
 
-    def run_flow(ga: np.ndarray, gb: np.ndarray, ov: np.ndarray,
-                 init: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
-        rh_f, rw_f = ga.shape[:2]
-        if init is not None:
-            fx0, fy0 = init
-            yy_r, xx_r = np.mgrid[0:rh_f, 0:rw_f].astype(np.float32)
-            gb_w = cv2.remap(gb, xx_r + fx0, yy_r + fy0, cv2.INTER_LINEAR,
-                             borderMode=cv2.BORDER_REPLICATE)
-            ga_i = ga.copy()
-            ga_i[~ov] = 128
-            gb_w[~ov] = 128
-            df = dis.calc(ga_i, gb_w, None)
-            return np.stack([fx0 + df[..., 0], fy0 + df[..., 1]], axis=-1)
-        ga_i = ga.copy()
-        gb_i = gb.copy()
-        ga_i[~ov] = 128
-        gb_i[~ov] = 128
-        return dis.calc(ga_i, gb_i, None)
-
-    for (a_id, b_id), chunks in pairs_coords.items():
+    def _solve_pair(item):
+        (a_id, b_id), chunks = item
         pts = np.vstack(chunks)
         if len(pts) < 10:
-            continue
+            return None
         ax, ay, aw, ah = s_boxes[a_id]
         bx, by, bw, bh = s_boxes[b_id]
         rx0 = max(ax, bx, int(pts[:, 0].min()) - pad_roi)
@@ -859,13 +847,13 @@ def _compute_warp_pass(patches: list[Patch], orig_masks: list[np.ndarray],
         ry1 = min(ay + ah, by + bh, int(pts[:, 1].max()) + pad_roi + 1)
         rw, rh = rx1 - rx0, ry1 - ry0
         if rw < 16 or rh < 16:
-            continue
+            return None
 
         pw_roi: np.ndarray | None = None
         if polar_row is not None:
             pw_roi = polar_row[np.clip(np.arange(ry0, ry1), 0, sh - 1)][:, None]
             if float(pw_roi.max()) < 0.02:
-                continue
+                return None
 
         ga = s_norms[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax]
         gb = s_norms[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx]
@@ -873,11 +861,38 @@ def _compute_warp_pass(patches: list[Patch], orig_masks: list[np.ndarray],
         ob = s_origs[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx]
         ov = oa & ob
         if int(ov.sum()) < 64:
-            continue
+            return None
+
+        dis_local = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
+        try:
+            dis_local.setFinestScale(1)
+            dis_local.setVariationalRefinementIterations(3)
+        except AttributeError:
+            pass
+        bf_local = cv2.BFMatcher(cv2.NORM_L2) if use_sift else None
+
+        def run_flow(ga_r: np.ndarray, gb_r: np.ndarray, ov_r: np.ndarray,
+                     init: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
+            rh_f, rw_f = ga_r.shape[:2]
+            if init is not None:
+                fx0, fy0 = init
+                yy_f, xx_f = np.mgrid[0:rh_f, 0:rw_f].astype(np.float32)
+                gb_w = cv2.remap(gb_r, xx_f + fx0, yy_f + fy0, cv2.INTER_LINEAR,
+                                 borderMode=cv2.BORDER_REPLICATE)
+                ga_i = ga_r.copy()
+                ga_i[~ov_r] = 128
+                gb_w[~ov_r] = 128
+                df = dis_local.calc(ga_i, gb_w, None)
+                return np.stack([fx0 + df[..., 0], fy0 + df[..., 1]], axis=-1)
+            ga_i = ga_r.copy()
+            gb_i = gb_r.copy()
+            ga_i[~ov_r] = 128
+            gb_i[~ov_r] = 128
+            return dis_local.calc(ga_i, gb_i, None)
 
         init_ab: tuple[np.ndarray, np.ndarray] | None = None
         init_ba: tuple[np.ndarray, np.ndarray] | None = None
-        if use_sift and bf is not None:
+        if use_sift and bf_local is not None:
             def slice_kpts(pid: int, px: int, py: int):
                 kp_p, des_p = s_kpts[pid], s_desc[pid]
                 if des_p is None or len(kp_p) == 0:
@@ -900,7 +915,7 @@ def _compute_warp_pass(patches: list[Patch], orig_masks: list[np.ndarray],
 
             kpa_r, da_r = slice_kpts(a_id, ax, ay)
             kpb_r, db_r = slice_kpts(b_id, bx, by)
-            matched = _match_sift_inliers(kpa_r, da_r, kpb_r, db_r, max_shift, bf)
+            matched = _match_sift_inliers(kpa_r, da_r, kpb_r, db_r, max_shift, bf_local)
             if matched is not None:
                 pa_m, pb_m = matched
                 init_ab = _fit_tps_field(pa_m, pb_m - pa_m, rw, rh, max_shift)
@@ -990,7 +1005,7 @@ def _compute_warp_pass(patches: list[Patch], orig_masks: list[np.ndarray],
                    | ((mag < 1.5) & (err_before >= 4.5) & (err_before - err_after >= 1.8) & (err_after <= err_before * 0.75))
                    | ((err_before >= 6.0) & (err_before - err_after >= 3.5) & (err_after <= err_before * 0.72))))
         if int(good.sum()) < 16:
-            continue
+            return None
 
         conf = (good.astype(np.float32)
                 * np.exp(-0.5 * (fb_err / 3.2) ** 2)
@@ -1017,14 +1032,32 @@ def _compute_warp_pass(patches: list[Patch], orig_masks: list[np.ndarray],
         if pw_roi is not None:
             anchor_0 = np.where((pw_roi < 0.05) & ov, 0.90, anchor_0).astype(np.float32)
         w_tot = w_strip + anchor_0
+        return (a_id, b_id, ry0, ry1, rx0, rx1,
+                fx_a_s * w_strip, fy_a_s * w_strip,
+                fx_b_s * w_strip, fy_b_s * w_strip,
+                w_tot, s_mask)
 
-        acc_x[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax] += fx_a_s * w_strip
-        acc_y[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax] += fy_a_s * w_strip
+    pair_items = list(pairs_coords.items())
+    if len(pair_items) > 1:
+        pair_workers = min(len(pair_items), max(1, (os.cpu_count() or 4) - 1))
+        with ThreadPoolExecutor(max_workers=pair_workers) as pool:
+            pair_results = list(pool.map(_solve_pair, pair_items))
+    else:
+        pair_results = [_solve_pair(pair_items[0])]
+
+    for res in pair_results:
+        if res is None:
+            continue
+        a_id, b_id, ry0, ry1, rx0, rx1, xa, ya, xb, yb, w_tot, s_mask = res
+        ax, ay = s_boxes[a_id][0], s_boxes[a_id][1]
+        bx, by = s_boxes[b_id][0], s_boxes[b_id][1]
+        acc_x[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax] += xa
+        acc_y[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax] += ya
         acc_w[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax] += w_tot
         seam_bin[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax] |= s_mask
 
-        acc_x[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx] += fx_b_s * w_strip
-        acc_y[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx] += fy_b_s * w_strip
+        acc_x[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx] += xb
+        acc_y[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx] += yb
         acc_w[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx] += w_tot
         seam_bin[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx] |= s_mask
 
@@ -1070,14 +1103,15 @@ def _compute_warp_pass(patches: list[Patch], orig_masks: list[np.ndarray],
 
 def compute_seam_warps(patches: list[Patch], orig_masks: list[np.ndarray],
                        canvas: tuple[int, int, int, int],
-                       wrap_width: int = 0, work_max_dim: int = 1000,
+                       wrap_width: int = 0, work_max_dim: int = 720,
                        max_shift_frac: float = 0.11,
                        band_frac: float = 0.22,
-                       equirect_lat_spec: tuple[float, float] | None = None) -> dict[int, SeamWarp]:
-    """이음선을 사이에 둔 두 사진의 국소 시차 어긋남을 2단계 하이브리드 광학 흐름으로 맞춘다.
+                       equirect_lat_spec: tuple[float, float] | None = None,
+                       two_pass: bool = True) -> dict[int, SeamWarp]:
+    """이음선을 사이에 둔 두 사진의 국소 시차 어긋남을 하이브리드 광학 흐름으로 맞춘다.
 
     1단계에서 SIFT-TPS + 국소정규화 DIS 로 근경 바닥의 큰 시차까지 붙인 뒤,
-    2단계 잔차 DIS 로 남은 어긋남을 메우고 단일 연속 변위 필드로 합성해 반환한다.
+    two_pass 이고 1단계 변위가 큰 경우에만 2단계 잔차 DIS 로 남은 어긋남을 메운다.
     """
     if len(patches) < 2 or len(orig_masks) != len(patches):
         return {}
@@ -1093,24 +1127,27 @@ def compute_seam_warps(patches: list[Patch], orig_masks: list[np.ndarray],
     if not f1:
         return {}
 
-    p_tmp: list[Patch] = []
-    for p, om in zip(patches, orig_masks):
-        im = p.image
-        if p.image_id in f1:
-            fx1, fy1, sc1, _ = f1[p.image_id]
-            sw1 = SeamWarp(
-                dx=(fx1 / sc1).astype(np.float32),
-                dy=(fy1 / sc1).astype(np.float32),
-                corner=p.corner,
-                ref_size=(p.image.shape[1], p.image.shape[0]),
-            )
-            im = apply_seam_warp(im, om, p.corner, sw1)
-        p_tmp.append(Patch(p.image_id, im, p.mask, p.corner))
+    max_d1 = max(float(np.hypot(fx, fy).max()) / sc for fx, fy, sc, _ in f1.values())
+    f2: dict[int, tuple[np.ndarray, np.ndarray, float, np.ndarray]] = {}
+    if two_pass and max_d1 >= 3.0:
+        p_tmp: list[Patch] = []
+        for p, om in zip(patches, orig_masks):
+            im = p.image
+            if p.image_id in f1:
+                fx1, fy1, sc1, _ = f1[p.image_id]
+                sw1 = SeamWarp(
+                    dx=(fx1 / sc1).astype(np.float32),
+                    dy=(fy1 / sc1).astype(np.float32),
+                    corner=p.corner,
+                    ref_size=(p.image.shape[1], p.image.shape[0]),
+                )
+                im = apply_seam_warp(im, om, p.corner, sw1)
+            p_tmp.append(Patch(p.image_id, im, p.mask, p.corner))
 
-    f2 = _compute_warp_pass(p_tmp, orig_masks, canvas, use_sift=False,
-                            work_max_dim=work_max_dim,
-                            max_shift_frac=0.04, band_frac=0.14,
-                            equirect_lat_spec=equirect_lat_spec)
+        f2 = _compute_warp_pass(p_tmp, orig_masks, canvas, use_sift=False,
+                                work_max_dim=work_max_dim,
+                                max_shift_frac=0.04, band_frac=0.14,
+                                equirect_lat_spec=equirect_lat_spec)
 
     warps: dict[int, SeamWarp] = {}
     for p in patches:
@@ -1188,23 +1225,45 @@ def apply_seam_warp(img: np.ndarray, orig_mask: np.ndarray,
             dy_t[over] *= scale_clamp
             mag = np.hypot(dx_t, dy_t)
 
-    if float(mag.max()) < 0.1:
+    max_m = float(mag.max())
+    if max_m < 0.2:
         return img
 
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    map_x = xx + dx_t
-    map_y = yy + dy_t
+    x_idx = np.arange(w, dtype=np.float32)
+    y_idx = np.arange(h, dtype=np.float32)
     has_hole = orig_mask.size == h * w and not orig_mask.all()
-    oob = (float(map_x.min()) < 0.0 or float(map_x.max()) > w - 1.0
-           or float(map_y.min()) < 0.0 or float(map_y.max()) > h - 1.0)
+    b = min(max(1, int(np.ceil(max_m)) + 1), min(h, w))
+    oob = (float((dx_t[:, :b] + x_idx[:b][None, :]).min()) < 0.0
+           or float((dx_t[:, w - b:] + x_idx[w - b:][None, :]).max()) > w - 1.0
+           or float((dy_t[:b, :] + y_idx[:b][:, None]).min()) < 0.0
+           or float((dy_t[h - b:, :] + y_idx[h - b:][:, None]).max()) > h - 1.0)
     if has_hole or oob:
-        valid_f = ((orig_mask > 0).astype(np.float32) if orig_mask.size == h * w
-                   else np.ones((h, w), np.float32))
-        dx_t, dy_t = _directional_pullback(valid_f, dx_t, dy_t)
-        map_x = xx + dx_t
-        map_y = yy + dy_t
+        if max(h, w) > 400:
+            ps = 360.0 / max(h, w)
+            sw_p, sh_p = max(8, round(w * ps)), max(8, round(h * ps))
+            if orig_mask.size == h * w:
+                valid_s = cv2.resize(orig_mask, (sw_p, sh_p), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+            else:
+                valid_s = np.ones((sh_p, sw_p), np.float32)
+            dx_s = cv2.resize(dx_t, (sw_p, sh_p), interpolation=cv2.INTER_LINEAR) * (sw_p / float(w))
+            dy_s = cv2.resize(dy_t, (sw_p, sh_p), interpolation=cv2.INTER_LINEAR) * (sh_p / float(h))
+            scale_s = _directional_pullback_scale(valid_s, dx_s, dy_s)
+            if float(scale_s.min()) < 0.999:
+                scale_full = cv2.resize(scale_s, (w, h), interpolation=cv2.INTER_LINEAR)
+                dx_t *= scale_full
+                dy_t *= scale_full
+        else:
+            valid_f = ((orig_mask > 0).astype(np.float32) if orig_mask.size == h * w
+                       else np.ones((h, w), np.float32))
+            dx_t, dy_t = _directional_pullback(valid_f, dx_t, dy_t)
 
-    return cv2.remap(img, map_x, map_y, interp, borderMode=cv2.BORDER_REPLICATE)
+    dx_t += x_idx[None, :]
+    dy_t += y_idx[:, None]
+    if max(h, w) > 400 and (has_hole or oob):
+        np.clip(dx_t, 0.0, float(w - 1), out=dx_t)
+        np.clip(dy_t, 0.0, float(h - 1), out=dy_t)
+
+    return cv2.remap(img, dx_t, dy_t, interp, borderMode=cv2.BORDER_REPLICATE)
 
 
 # OpenCV 5 의 Python 바인딩에서 VoronoiSeamFinder 와 NoSeamFinder 는 find()

@@ -56,6 +56,7 @@ def _snapshot(p):
         images={i: replace(im) for i, im in p.images.items()},
         params={i: replace(q) for i, q in p.params.items()},
         lenses={i: replace(l) for i, l in p.lenses.items()},
+        control_points=list(p.control_points),
         settings=replace(p.settings),
         anchor=p.anchor,
         exposure_ev=dict(p.exposure_ev),
@@ -77,7 +78,7 @@ def _plain(o):
 def master_key(p) -> str:
     """합성 결과를 좌우하는 것들만 모아 지문을 낸다."""
     data = {
-        "ids": sorted(p.active_ids),
+        "ids": sorted(p.aligned_ids()),
         "paths": {str(i): str(im.path) for i, im in p.images.items()},
         "params": _plain(p.params),
         "lenses": _plain(p.lenses),
@@ -95,7 +96,7 @@ def _build(p, cache_dir) -> tuple[np.ndarray, PanoLayout]:
     # 원판은 자르지 않고 구 전체(360x180)로 만든다. 사진이 덮는 범위에 맞춰
     # 자르면, 그 범위를 사진 테두리의 표본점으로만 재기 때문에 표본 사이로 삐져나온
     # 천정·천저 끝이 잘려 나간다. 끄는 중에만 하늘에 검은 점이 보였던 이유다.
-    lay = compute_layout(p.active_params(), p.lenses, p.sizes(), "equirect",
+    lay = compute_layout(p.aligned_params(), p.lenses, p.sizes(), "equirect",
                          center=(0.0, 0.0, 0.0), max_dim=MASTER_DIM, fov=(360.0, 180.0))
     img, lay, _ = render.render_preview(p, cache_dir, max_dim=MASTER_DIM, layout=lay)
     if lay.wraps:
