@@ -31,7 +31,8 @@ import numpy as np
 from .blend import (Patch, SeamWarp, _assign_clean_owners, apply_field,
                     apply_gains, apply_seam_warp, blend, compute_seam_warps,
                     dilate_feather_overlap, distance_partition, find_seams,
-                    gains_to_ev, match_low_frequency, solve_gains)
+                    gains_to_ev, match_low_frequency,
+                    refine_seams_around_warped, solve_gains)
 from .camera import ImageParams, Lens
 from .images import build_proxy, imwrite, read_image
 from . import photometric, sysmem
@@ -215,18 +216,24 @@ def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
         wrap_w = lay.full_w if pad else 0
         if project.settings.seam in ("dp_color_grad", "graphcut"):
             # 넉넉한 겹침 회랑을 남겨 DP/GraphCut 이 바닥 타일·건물 경계를 피해
-            # 최적의 이음선을 고르게 하고, 그 주변의 시차 어긋남을 미세 정렬로 메운다.
+            # 최적의 이음선을 고르게 하고, 그 주변의 시차 어긋남을 미세 정렬로 메운 뒤
+            # 정렬된 좁은 띠 안에서 이음선을 한 번 더 다듬는다.
             distance_partition(patches, canvas, wrap_width=wrap_w, corridor=0.45)
             find_seams(patches, project.settings.seam, work_scale=0.5,
-                       canvas=canvas, wrap_width=wrap_w)
+                       canvas=canvas, wrap_width=wrap_w, orig_masks=orig_masks)
             seam_warps = compute_seam_warps(patches, orig_masks, canvas,
                                             wrap_width=wrap_w)
-            for p, om in zip(patches, orig_masks):
-                sw = seam_warps.get(p.image_id)
-                if sw is not None:
-                    p.image = apply_seam_warp(p.image, om, p.corner, sw,
-                                              coord_scale=1.0,
-                                              interp=cv2.INTER_LINEAR)
+            if seam_warps:
+                for p, om in zip(patches, orig_masks):
+                    sw = seam_warps.get(p.image_id)
+                    if sw is not None:
+                        p.image = apply_seam_warp(p.image, om, p.corner, sw,
+                                                  coord_scale=1.0,
+                                                  interp=cv2.INTER_LINEAR)
+                refine_seams_around_warped(patches, orig_masks,
+                                           project.settings.seam,
+                                           work_scale=0.5, canvas=canvas,
+                                           wrap_width=wrap_w)
         else:
             distance_partition(patches, canvas, wrap_width=wrap_w, corridor=0.0)
         if project.settings.blender == "feather":
@@ -436,9 +443,20 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
             distance_partition(gpatches, guide_canvas,
                                wrap_width=g_wrap_w, corridor=0.45)
             find_seams(gpatches, s.seam, work_scale=1.0,
-                       canvas=guide_canvas, wrap_width=g_wrap_w)
+                       canvas=guide_canvas, wrap_width=g_wrap_w,
+                       orig_masks=g_orig_masks)
             seam_warps = compute_seam_warps(gpatches, g_orig_masks,
                                             guide_canvas, wrap_width=g_wrap_w)
+            if seam_warps:
+                for p, om in zip(gpatches, g_orig_masks):
+                    sw = seam_warps.get(p.image_id)
+                    if sw is not None:
+                        p.image = apply_seam_warp(p.image, om, p.corner, sw,
+                                                  coord_scale=1.0,
+                                                  interp=cv2.INTER_LINEAR)
+                refine_seams_around_warped(gpatches, g_orig_masks, s.seam,
+                                           work_scale=1.0, canvas=guide_canvas,
+                                           wrap_width=g_wrap_w)
         else:
             distance_partition(gpatches, guide_canvas,
                                wrap_width=g_wrap_w, corridor=0.0)
@@ -580,7 +598,7 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
             if sw is not None:
                 p.image = apply_seam_warp(p.image, orig_mask, corner, sw,
                                           coord_scale=guide_scale, interp=interp,
-                                          max_disp_px=TILE_MARGIN * 0.45)
+                                          max_disp_px=TILE_MARGIN * 0.78)
             patches.append(p)
             orig_masks.append(orig_mask)
             if gscore is not None:
