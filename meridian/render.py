@@ -28,8 +28,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .blend import (Patch, apply_field, apply_gains, blend, distance_partition,
-                    find_seams, gains_to_ev, match_low_frequency, solve_gains)
+from .blend import (Patch, SeamWarp, _assign_clean_owners, apply_field,
+                    apply_gains, apply_seam_warp, blend, compute_seam_warps,
+                    dilate_feather_overlap, distance_partition, find_seams,
+                    gains_to_ev, match_low_frequency, solve_gains)
 from .camera import ImageParams, Lens
 from .images import build_proxy, imwrite, read_image
 from . import photometric, sysmem
@@ -206,15 +208,29 @@ def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
         match_low_frequency(patches, canvas, strength=project.settings.low_freq,
                             wrap_width=lay.full_w if pad else 0)
 
-    if project.settings.seam != "none":
+    if project.settings.seam != "none" and len(patches) > 1:
         if progress:
             progress("seam", 0.7, "이음선 찾는 중…")
-        # 먼저 거리 변환으로 크게 나눠 각 사진이 넓은 면을 통째로 맡게 하고,
-        # 그 다음에만 선택된 방법으로 경계를 다듬는다. 순서를 바꾸면 천정처럼
-        # 여러 사진이 모이는 곳에서 경계가 잘게 쪼개진다.
-        distance_partition(patches, canvas, wrap_width=lay.full_w if pad else 0)
+        orig_masks = [p.mask.copy() for p in patches]
+        wrap_w = lay.full_w if pad else 0
         if project.settings.seam in ("dp_color_grad", "graphcut"):
-            find_seams(patches, project.settings.seam, work_scale=0.5)
+            # 넉넉한 겹침 회랑을 남겨 DP/GraphCut 이 바닥 타일·건물 경계를 피해
+            # 최적의 이음선을 고르게 하고, 그 주변의 시차 어긋남을 미세 정렬로 메운다.
+            distance_partition(patches, canvas, wrap_width=wrap_w, corridor=0.45)
+            find_seams(patches, project.settings.seam, work_scale=0.5,
+                       canvas=canvas, wrap_width=wrap_w)
+            seam_warps = compute_seam_warps(patches, orig_masks, canvas,
+                                            wrap_width=wrap_w)
+            for p, om in zip(patches, orig_masks):
+                sw = seam_warps.get(p.image_id)
+                if sw is not None:
+                    p.image = apply_seam_warp(p.image, om, p.corner, sw,
+                                              coord_scale=1.0,
+                                              interp=cv2.INTER_LINEAR)
+        else:
+            distance_partition(patches, canvas, wrap_width=wrap_w, corridor=0.0)
+        if project.settings.blender == "feather":
+            dilate_feather_overlap(patches, orig_masks, radius=10)
 
     outlines = [p.mask.copy() for p in patches] if show_seams else None
     if progress:
@@ -412,11 +428,20 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
                                      strength=s.low_freq, return_fields=True,
                                      wrap_width=guide_lay.full_w if guide_pad else 0) or {}
 
+    seam_warps: dict[int, SeamWarp] = {}
     if s.seam != "none" and len(gpatches) > 1:
-        distance_partition(gpatches, guide_canvas,
-                           wrap_width=guide_lay.full_w if guide_pad else 0)
+        g_orig_masks = [p.mask.copy() for p in gpatches]
+        g_wrap_w = guide_lay.full_w if guide_pad else 0
         if s.seam in ("dp_color_grad", "graphcut"):
-            find_seams(gpatches, s.seam, work_scale=1.0)
+            distance_partition(gpatches, guide_canvas,
+                               wrap_width=g_wrap_w, corridor=0.45)
+            find_seams(gpatches, s.seam, work_scale=1.0,
+                       canvas=guide_canvas, wrap_width=g_wrap_w)
+            seam_warps = compute_seam_warps(gpatches, g_orig_masks,
+                                            guide_canvas, wrap_width=g_wrap_w)
+        else:
+            distance_partition(gpatches, guide_canvas,
+                               wrap_width=g_wrap_w, corridor=0.0)
     for p in gpatches:
         guides[p.image_id] = (p.mask, p.corner)
     del gpatches
@@ -520,6 +545,8 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
             return
 
         patches: list[Patch] = []
+        orig_masks: list[np.ndarray] = []
+        guide_scores: list[np.ndarray] = []
         for i in members:
             src = project.images[i]
             # 이 사진이 실제로 닿는 곳만 워핑한다. 타일 전체를 넘기면 닿지도
@@ -527,16 +554,21 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
             sub = boxes[i]
             if sub is None:
                 continue
-            img, mask, corner = warp_image(
+            img, orig_mask, corner = warp_image(
                 full_image(i), project.params[i],
                 project.lenses[project.params[i].lens_id],
                 lay, src_size=(src.width, src.height), roi=sub, interp=interp)
-            if not (mask.size and mask.any()):
+            if not (orig_mask.size and orig_mask.any()):
                 continue
-            mask = _apply_guide_mask(mask, corner, guides.get(i), guide_scale)
-            if not mask.any():
-                continue
-            p = Patch(i, img, mask, corner)
+            gscore = None
+            if s.seam != "none" and guides:
+                gscore = _upsample_guide_mask(orig_mask.shape[:2], corner,
+                                              guides.get(i), guide_scale)
+                if gscore is not None and not (gscore > 0).any() and len(members) > 1:
+                    continue
+                if gscore is None:
+                    gscore = np.zeros_like(orig_mask)
+            p = Patch(i, img, orig_mask.copy(), corner)
             if i in gain_by_id or project.exposure_ev:
                 apply_gains([p], np.array([gain_by_id.get(i, np.ones(3))]),
                             project.exposure_ev)
@@ -544,10 +576,27 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
                 p.image = apply_field(p.image, p.corner, fields[i],
                                       (guide_canvas[0], guide_canvas[1]),
                                       coord_scale=guide_scale)
+            sw = seam_warps.get(i)
+            if sw is not None:
+                p.image = apply_seam_warp(p.image, orig_mask, corner, sw,
+                                          coord_scale=guide_scale, interp=interp,
+                                          max_disp_px=TILE_MARGIN * 0.45)
             patches.append(p)
+            orig_masks.append(orig_mask)
+            if gscore is not None:
+                guide_scores.append(gscore)
 
         if not patches:
             return
+        if s.seam != "none" and guides and len(guide_scores) == len(patches):
+            _assign_clean_owners(patches, guide_scores, (ex0, ey0, ew, eh))
+            kept = [(p, om) for p, om in zip(patches, orig_masks) if p.mask.any()]
+            if not kept:
+                return
+            patches = [p for p, _ in kept]
+            orig_masks = [om for _, om in kept]
+            if s.blender == "feather" and len(patches) > 1:
+                dilate_feather_overlap(patches, orig_masks, radius=10)
         tile_img, tile_mask = blend(patches, (ex0, ey0, ew, eh),
                                     mode=s.blender, num_bands=s.num_bands)
         # 가운데 영역만 캔버스에 쓴다 — 타일끼리 겹치지 않아 잠글 필요가 없다
@@ -725,28 +774,29 @@ def _rect_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) ->
     return not (ax + aw <= bx or bx + bw <= ax or ay + ah <= by or by + bh <= ay)
 
 
-def _apply_guide_mask(mask: np.ndarray, corner: tuple[int, int],
-                      guide: tuple[np.ndarray, tuple[int, int]] | None,
-                      guide_scale: float) -> np.ndarray:
-    """프록시에서 구한 이음선 마스크를 이 타일 조각에 입힌다.
-
-    배율이 1 이라고 건너뛰면 안 된다. 이 함수가 하는 일은 '확대' 가 아니라
-    '이 조각이 이음선 안쪽인지 가려내기' 이고, 좌표를 맞추는 일은 배율과
-    무관하게 필요하다. 건너뛰면 이음선이 통째로 사라져 겹친 사진들이 전부
-    섞이고, 하늘에 렌즈 모양 호가 줄줄이 남는다 — 1800px 이하 출력에서만
-    나타나서 눈에 덜 띄었을 뿐이다.
-    """
+def _upsample_guide_mask(shape: tuple[int, int], corner: tuple[int, int],
+                         guide: tuple[np.ndarray, tuple[int, int]] | None,
+                         guide_scale: float) -> np.ndarray | None:
+    """프록시에서 구한 이음선 마스크를 이 타일 조각 크기의 연속 점수로 확대한다."""
     if guide is None:
-        return mask
+        return None
     gmask, gcorner = guide
-    h, w = mask.shape[:2]
-    # 이 조각이 가이드 좌표계에서 차지하는 영역
+    h, w = shape
     gx = corner[0] * guide_scale - gcorner[0]
     gy = corner[1] * guide_scale - gcorner[1]
     M = np.array([[1.0 / guide_scale, 0.0, -gx / guide_scale],
                   [0.0, 1.0 / guide_scale, -gy / guide_scale]], np.float32)
-    up = cv2.warpAffine(gmask, M, (w, h), flags=cv2.INTER_LINEAR,
-                        borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    return cv2.warpAffine(gmask, M, (w, h), flags=cv2.INTER_LINEAR,
+                          borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+
+
+def _apply_guide_mask(mask: np.ndarray, corner: tuple[int, int],
+                      guide: tuple[np.ndarray, tuple[int, int]] | None,
+                      guide_scale: float) -> np.ndarray:
+    """프록시에서 구한 이음선 마스크를 이 타일 조각에 입힌다."""
+    up = _upsample_guide_mask(mask.shape[:2], corner, guide, guide_scale)
+    if up is None:
+        return mask
     return ((up > 110) & (mask > 0)).astype(np.uint8) * 255
 
 

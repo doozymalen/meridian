@@ -591,13 +591,43 @@ def optimize(cps, images: dict[int, ImageParams], lenses: dict[int, Lens],
         ftol=1e-5, xtol=1e-5, gtol=1e-5,
     )
     prob.unpack(res.x)
-
+    total_nfev += int(res.nfev)
     per_point = point_errors(prob)
+
+    if robust and mode != MODE_POSITION_FOV and len(prob.pair_cps) >= 16 and per_point.size >= 16:
+        med = float(np.median(per_point))
+        p90 = float(np.percentile(per_point, 90))
+        if p90 > 6.0 and med < p90 * 0.60:
+            x_prev = res.x.copy()
+            if finite.any():
+                x_prev[finite] = np.clip(x_prev[finite], lb[finite] + 1e-9, ub[finite] - 1e-9)
+            polish_scale = float(np.clip(med * 1.5, 2.5, 6.0))
+            res2 = least_squares(
+                prob.residuals, x_prev,
+                bounds=(lb, ub),
+                jac_sparsity=S,
+                method="trf",
+                loss="cauchy",
+                f_scale=polish_scale,
+                x_scale="jac",
+                max_nfev=min(20, max_iter) * (len(x0) + 1),
+                ftol=1e-5, xtol=1e-5, gtol=1e-5,
+            )
+            total_nfev += int(res2.nfev)
+            prob.unpack(res2.x)
+            errs2 = point_errors(prob)
+            med2 = float(np.median(errs2)) if errs2.size else med
+            if med2 <= med * 1.05:
+                per_point = errs2
+                res = res2
+            else:
+                prob.unpack(x_prev)
+
     rms = float(np.sqrt(np.mean(per_point ** 2))) if per_point.size else 0.0
     return OptimizeResult(
         images=prob.images, lenses=prob.lenses, rms=rms,
         max_error=float(per_point.max()) if per_point.size else 0.0,
-        per_point=per_point, iterations=total_nfev + int(res.nfev),
+        per_point=per_point, iterations=total_nfev,
         message=str(res.message), converged=bool(res.success),
         points=active_cps,
     )

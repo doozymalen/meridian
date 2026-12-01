@@ -33,6 +33,16 @@ class Patch:
         return (self.corner[0], self.corner[1], w, h)
 
 
+@dataclass
+class SeamWarp:
+    """이음선 주변의 시차 어긋남을 메우는 연속 변위 필드."""
+
+    dx: np.ndarray                    # 기준 캔버스 픽셀 단위 가로 변위 (float32)
+    dy: np.ndarray                    # 기준 캔버스 픽셀 단위 세로 변위 (float32)
+    corner: tuple[int, int]           # 기준 캔버스상 패치 좌상단 (x, y)
+    ref_size: tuple[int, int]         # 기준 캔버스상 패치 크기 (w, h)
+
+
 # ---------------------------------------------------------------- 노출 보정
 
 def solve_gains(patches: list[Patch], per_channel: bool = True,
@@ -300,24 +310,72 @@ def apply_field(img: np.ndarray, corner: tuple[int, int],
 
 # ---------------------------------------------------------------- 심 찾기
 
+def _assign_clean_owners(patches: list[Patch], score_maps: list[np.ndarray],
+                         canvas: tuple[int, int, int, int],
+                         wrap_width: int = 0) -> None:
+    """확대된 이음선/거리 점수를 전체 캔버스에서 단일 소유자(서로소)로 분할한다.
+
+    패치마다 마스크를 부풀려 겹쳐 두면 MultiBandBlender 가 고주파 대역까지
+    50:50 으로 섞어 시차 구간에 6~10px 이중 잔상(고스트 띠)이 남는다.
+    반대로 단순 이진화하면 경계에 한두 픽셀 빈틈이 생겨 검은 실선이 뜬다.
+    모든 유효 픽셀을 점수 최고 패치에 배타적으로 배정하면 빈틈도 고스트 띠도
+    함께 사라지며, 360도 덧댐 구간도 좌우 동일 소유자로 일관되게 맞물린다.
+    """
+    x0, y0, cw, ch = canvas
+    if cw <= 0 or ch <= 0:
+        return
+    score = np.full((ch, cw), -1, np.int16)
+    owner = np.full((ch, cw), -1, np.int16)
+
+    for k, (p, up) in enumerate(zip(patches, score_maps)):
+        ph, pw = p.mask.shape[:2]
+        dx, dy = p.corner[0] - x0, p.corner[1] - y0
+        sx0, sy0 = max(0, -dx), max(0, -dy)
+        dx0, dy0 = max(0, dx), max(0, dy)
+        rw = min(pw - sx0, cw - dx0)
+        rh = min(ph - sy0, ch - dy0)
+        if rw <= 0 or rh <= 0:
+            continue
+        valid = p.mask[sy0:sy0 + rh, sx0:sx0 + rw] > 0
+        u_sub = up[sy0:sy0 + rh, sx0:sx0 + rw].astype(np.int16)
+        win = valid & (u_sub > score[dy0:dy0 + rh, dx0:dx0 + rw])
+        score[dy0:dy0 + rh, dx0:dx0 + rw][win] = u_sub[win]
+        owner[dy0:dy0 + rh, dx0:dx0 + rw][win] = k
+
+    if wrap_width and 0 < wrap_width < cw:
+        pad_l = (cw - wrap_width) // 2
+        pad_r = cw - wrap_width - pad_l
+        if pad_l > 0 and pad_l <= wrap_width:
+            owner[:, :pad_l] = owner[:, wrap_width:wrap_width + pad_l]
+        if pad_r > 0 and pad_l + pad_r <= cw:
+            owner[:, pad_l + wrap_width:] = owner[:, pad_l:pad_l + pad_r]
+
+    for k, p in enumerate(patches):
+        ph, pw = p.mask.shape[:2]
+        dx, dy = p.corner[0] - x0, p.corner[1] - y0
+        sx0, sy0 = max(0, -dx), max(0, -dy)
+        dx0, dy0 = max(0, dx), max(0, dy)
+        rw = min(pw - sx0, cw - dx0)
+        rh = min(ph - sy0, ch - dy0)
+        nm = np.zeros_like(p.mask)
+        if rw > 0 and rh > 0:
+            keep = (owner[dy0:dy0 + rh, dx0:dx0 + rw] == k) & (p.mask[sy0:sy0 + rh, sx0:sx0 + rw] > 0)
+            nm[sy0:sy0 + rh, sx0:sx0 + rw] = keep.astype(np.uint8) * 255
+        p.mask = nm
+
+
 def distance_partition(patches: list[Patch], canvas: tuple[int, int, int, int],
-                       work_scale: float = 0.35, wrap_width: int = 0) -> None:
+                       work_scale: float = 0.35, wrap_width: int = 0,
+                       corridor: float = 0.0) -> None:
     """각 화소를 '자기 안쪽 깊숙이 있는' 사진에게 준다.
 
     천정이나 바닥처럼 모든 사진의 가장자리가 한데 모이는 곳에서는, 쌍끼리
     이음선을 찾는 방식이 경계를 잘게 쪼갠다. 그러면 구름처럼 장마다 모습이
     다른 대상이 여러 조각으로 맞붙어 원호 모양 경계가 그대로 드러난다.
 
-    그래서 먼저 거리 변환으로 크게 나눈다. 화소마다 '그 사진의 유효 영역
-    안쪽으로 얼마나 깊은가'를 재고 가장 깊은 사진에게 준다. 경계가 단순해져
-    한 사진이 넓은 면을 통째로 맡고, 각 사진의 가장자리(품질이 나쁜 쪽)는
-    자연스럽게 밀려난다.
-
-    wrap_width 는 360도에 해당하는 캔버스 폭이다. 이 값을 주면 좌우 끝을
-    이어진 것으로 보고 깊이를 잰다. 이걸 빼먹으면 경계를 걸친 사진이 양쪽에
-    두 조각으로 나뉘어, 실제로는 한복판인 곳이 '가장자리'로 계산된다.
-    그 결과 왼쪽 끝과 오른쪽 끝에서 서로 다른 사진이 이겨 파노라마를
-    빙 돌렸을 때 이음매가 한 줄 나타난다.
+    corridor > 0 을 주면 보로노이 경계 안팎의 넉넉한 회랑(예: 0.45)을 남겨
+    후속 DP/GraphCut 이 바닥 타일·건물 경계를 피해 최적의 이음선을 고를 수
+    있게 한다. corridor <= 0 이면 깨끗한 단일 소유자 분할로 마무리한다.
     """
     if len(patches) < 2:
         return
@@ -329,6 +387,7 @@ def distance_partition(patches: list[Patch], canvas: tuple[int, int, int, int],
 
     best_d = np.zeros((sh, sw), np.float32)
     best_i = np.full((sh, sw), -1, np.int16)
+    dists: list[np.ndarray | None] = []
     boxes: list[tuple[int, int, int, int]] = []
 
     for k, p in enumerate(patches):
@@ -347,6 +406,7 @@ def distance_partition(patches: list[Patch], canvas: tuple[int, int, int, int],
         w = min(nw - sx0, sw - dx0)
         h = min(nh - sy0, sh - dy0)
         if w <= 0 or h <= 0:
+            dists.append(None)
             continue
         full[dy0:dy0 + h, dx0:dx0 + w] = mk[sy0:sy0 + h, sx0:sx0 + w]
 
@@ -358,15 +418,36 @@ def distance_partition(patches: list[Patch], canvas: tuple[int, int, int, int],
         else:
             dist = cv2.distanceTransform((full > 0).astype(np.uint8), cv2.DIST_L2, 3)
 
+        dists.append(dist if corridor > 0.0 else None)
         win = dist > best_d
         best_d[win] = dist[win]
         best_i[win] = k
 
+    if corridor > 0.0:
+        thresh = best_d * float(np.clip(1.0 - corridor, 0.05, 0.99))
+        for k, p in enumerate(patches):
+            if dists[k] is None:
+                p.mask[:] = 0
+                continue
+            ph, pw = p.mask.shape[:2]
+            dx, dy, nw, nh = boxes[k]
+            keep_full = ((best_i == k) | ((dists[k] > 0) & (dists[k] >= thresh))).astype(np.uint8) * 255
+            own = np.zeros((nh, nw), np.uint8)
+            sx0, sy0 = max(0, -dx), max(0, -dy)
+            dx0, dy0 = max(0, dx), max(0, dy)
+            w = min(nw - sx0, sw - dx0)
+            h = min(nh - sy0, sh - dy0)
+            if w > 0 and h > 0:
+                own[sy0:sy0 + h, sx0:sx0 + w] = keep_full[dy0:dy0 + h, dx0:dx0 + w]
+            up = cv2.resize(own, (pw, ph), interpolation=cv2.INTER_LINEAR)
+            p.mask = ((up > 80) & (p.mask > 0)).astype(np.uint8) * 255
+        return
+
+    upsampled: list[np.ndarray] = []
     for k, p in enumerate(patches):
         ph, pw = p.mask.shape[:2]
         dx, dy, nw, nh = boxes[k]
         own_full = (best_i == k).astype(np.uint8) * 255
-        # 캔버스 좌표에서 패치 좌표로 되가져온다
         own = np.zeros((nh, nw), np.uint8)
         sx0, sy0 = max(0, -dx), max(0, -dy)
         dx0, dy0 = max(0, dx), max(0, dy)
@@ -374,19 +455,18 @@ def distance_partition(patches: list[Patch], canvas: tuple[int, int, int, int],
         h = min(nh - sy0, sh - dy0)
         if w > 0 and h > 0:
             own[sy0:sy0 + h, sx0:sx0 + w] = own_full[dy0:dy0 + h, dx0:dx0 + w]
-        up = cv2.resize(own, (pw, ph), interpolation=cv2.INTER_LINEAR)
-        grow = max(2, int(round(1.0 / scale)) + 1)
-        kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (grow * 2 + 1, grow * 2 + 1))
-        up = cv2.dilate((up > 110).astype(np.uint8), kern)
-        p.mask = ((up > 0) & (p.mask > 0)).astype(np.uint8) * 255
+        upsampled.append(cv2.resize(own, (pw, ph), interpolation=cv2.INTER_LINEAR))
+    _assign_clean_owners(patches, upsampled, canvas, wrap_width=wrap_width)
 
 
 def find_seams(patches: list[Patch], method: str = "dp_color_grad",
-               work_scale: float = 0.25) -> None:
+               work_scale: float = 0.25,
+               canvas: tuple[int, int, int, int] | None = None,
+               wrap_width: int = 0) -> None:
     """겹침 안에서 이음선을 정하고 patches 의 마스크를 그에 맞게 깎는다.
 
-    전체 해상도로 돌리면 감당이 안 되므로 축소본에서 찾고 되돌린다.
-    이음선은 몇 픽셀 어긋나도 블렌딩이 덮으므로 이 정도로 충분하다.
+    축소본에서 찾은 이음선을 전체 해상도 캔버스 기준 단일 소유자로 복원해,
+    마스크 빈틈(검은 실선)과 과도한 겹침(이중 잔상)을 모두 막는다.
     """
     if len(patches) < 2 or method == "none":
         return
@@ -415,17 +495,296 @@ def find_seams(patches: list[Patch], method: str = "dp_color_grad",
         seamed = small_masks
     seamed = [np.asarray(m.get() if hasattr(m, "get") else m) for m in seamed]
 
-    grow = max(2, int(round(1.0 / scale)) + 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (grow * 2 + 1, grow * 2 + 1))
-    for p, sm, (w, h) in zip(patches, seamed, shapes):
-        up = cv2.resize(sm, (w, h), interpolation=cv2.INTER_LINEAR)
-        m = (up > 100).astype(np.uint8)
-        # 축소본에서 찾은 이음선을 되키우면 경계가 흐려져 양쪽 마스크가 동시에
-        # 비는 한두 픽셀짜리 틈이 생기고, 그게 최종 결과에 검은 실선으로 남는다.
-        # 서로 조금 겹치도록 부풀려서 메운다 — 블렌더는 겹침을 알아서 처리한다.
-        m = cv2.dilate(m, kernel)
-        # 원래 유효 영역 밖으로는 절대 새지 않게 교집합을 취한다
-        p.mask = ((m > 0) & (p.mask > 0)).astype(np.uint8) * 255
+    if canvas is None:
+        min_x = min(p.corner[0] for p in patches)
+        min_y = min(p.corner[1] for p in patches)
+        max_x = max(p.corner[0] + p.mask.shape[1] for p in patches)
+        max_y = max(p.corner[1] + p.mask.shape[0] for p in patches)
+        canvas = (min_x, min_y, max_x - min_x, max_y - min_y)
+
+    upsampled = [cv2.resize(sm, (w, h), interpolation=cv2.INTER_LINEAR)
+                 for sm, (w, h) in zip(seamed, shapes)]
+    _assign_clean_owners(patches, upsampled, canvas, wrap_width=wrap_width)
+
+
+def dilate_feather_overlap(patches: list[Patch], orig_masks: list[np.ndarray],
+                           radius: int = 10) -> None:
+    """Feather 블렌더처럼 실제 겹침 폭이 필요한 모드를 위해 이음선 경계를 살짝 넓힌다."""
+    if radius <= 0 or len(patches) < 2 or len(orig_masks) != len(patches):
+        return
+    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius * 2 + 1, radius * 2 + 1))
+    for p, om in zip(patches, orig_masks):
+        if not p.mask.any():
+            continue
+        dil = cv2.dilate(p.mask, kern)
+        p.mask = ((dil > 0) & (om > 0)).astype(np.uint8) * 255
+
+
+def compute_seam_warps(patches: list[Patch], orig_masks: list[np.ndarray],
+                       canvas: tuple[int, int, int, int],
+                       wrap_width: int = 0, work_max_dim: int = 1000,
+                       max_shift_frac: float = 0.045,
+                       band_frac: float = 0.12) -> dict[int, SeamWarp]:
+    """이음선을 사이에 둔 두 사진의 국소 시차 어긋남을 대칭 광학 흐름으로 맞춘다.
+
+    각 쌍의 이음선 주변에서만 양방향 일관성·광도 개선 검사를 통과한 변위를 모으고,
+    매끄러운 정규화 합성곱과 야코비안 행렬식 보존(|J| >= 0.30)으로 패치 내부까지
+    부드럽게 감쇠시킨 변위 필드를 만든다. 360도 감싸기는 캔버스 좌우 여백에
+    동일 영상·소유자가 반영된 상태에서 자동으로 이어진다.
+    """
+    if len(patches) < 2 or len(orig_masks) != len(patches):
+        return {}
+    x0, y0, cw, ch = canvas
+    if cw < 16 or ch < 16:
+        return {}
+
+    scale = min(1.0, float(work_max_dim) / max(cw, ch))
+    sw, sh = max(16, round(cw * scale)), max(16, round(ch * scale))
+    max_shift = float(np.clip(min(sw, sh) * max_shift_frac, 10.0, 40.0))
+    band_px = float(np.clip(min(sw, sh) * band_frac, 28.0, 110.0))
+
+    s_grays: list[np.ndarray] = []
+    s_origs: list[np.ndarray] = []
+    s_boxes: list[tuple[int, int, int, int]] = []
+    owner = np.full((sh, sw), -1, np.int32)
+
+    for k, (p, om) in enumerate(zip(patches, orig_masks)):
+        ph, pw = p.mask.shape[:2]
+        nw, nh = max(1, round(pw * scale)), max(1, round(ph * scale))
+        dx = int(round((p.corner[0] - x0) * scale))
+        dy = int(round((p.corner[1] - y0) * scale))
+        resized = cv2.resize(p.image, (nw, nh), interpolation=cv2.INTER_AREA)
+        if resized.dtype != np.uint8:
+            resized = np.clip(resized, 0, 255).astype(np.uint8)
+        gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+        om_s = cv2.resize(om, (nw, nh), interpolation=cv2.INTER_NEAREST) > 0
+        sm_s = cv2.resize(p.mask, (nw, nh), interpolation=cv2.INTER_NEAREST) > 0
+        s_grays.append(gray)
+        s_origs.append(om_s)
+        s_boxes.append((dx, dy, nw, nh))
+        sx0, sy0 = max(0, -dx), max(0, -dy)
+        dx0, dy0 = max(0, dx), max(0, dy)
+        rw = min(nw - sx0, sw - dx0)
+        rh = min(nh - sy0, sh - dy0)
+        if rw > 0 and rh > 0:
+            owner[dy0:dy0 + rh, dx0:dx0 + rw][sm_s[sy0:sy0 + rh, sx0:sx0 + rw]] = k
+
+    # 인접한 소유자 경계별로 이음선 픽셀 좌표를 모은다
+    stride = len(patches) + 1
+    pairs_coords: dict[tuple[int, int], list[np.ndarray]] = {}
+    for axis in (0, 1):
+        a_map, b_map = (owner[:, :-1], owner[:, 1:]) if axis == 0 else (owner[:-1, :], owner[1:, :])
+        ys, xs = np.where((a_map >= 0) & (b_map >= 0) & (a_map != b_map))
+        if not len(ys):
+            continue
+        u, v = a_map[ys, xs], b_map[ys, xs]
+        lo, hi = np.minimum(u, v), np.maximum(u, v)
+        keys = lo.astype(np.int64) * stride + hi.astype(np.int64)
+        for key in np.unique(keys):
+            sel = keys == key
+            pairs_coords.setdefault((int(key // stride), int(key % stride)), []).append(
+                np.stack([xs[sel], ys[sel]], axis=1))
+
+    if not pairs_coords:
+        return {}
+
+    acc_x = [np.zeros((b[3], b[2]), np.float32) for b in s_boxes]
+    acc_y = [np.zeros((b[3], b[2]), np.float32) for b in s_boxes]
+    acc_w = [np.zeros((b[3], b[2]), np.float32) for b in s_boxes]
+    seam_bin = [np.zeros((b[3], b[2]), np.uint8) for b in s_boxes]
+
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    try:
+        dis.setFinestScale(1)
+        dis.setVariationalRefinementIterations(5)
+    except AttributeError:
+        pass
+    pad_roi = int(np.ceil(max_shift * 2.0)) + 16
+    strip_kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+
+    for (a_id, b_id), chunks in pairs_coords.items():
+        pts = np.vstack(chunks)
+        if len(pts) < 10:
+            continue
+        ax, ay, aw, ah = s_boxes[a_id]
+        bx, by, bw, bh = s_boxes[b_id]
+        rx0 = max(ax, bx, int(pts[:, 0].min()) - pad_roi)
+        ry0 = max(ay, by, int(pts[:, 1].min()) - pad_roi)
+        rx1 = min(ax + aw, bx + bw, int(pts[:, 0].max()) + pad_roi + 1)
+        ry1 = min(ay + ah, by + bh, int(pts[:, 1].max()) + pad_roi + 1)
+        rw, rh = rx1 - rx0, ry1 - ry0
+        if rw < 16 or rh < 16:
+            continue
+
+        ga = s_grays[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax]
+        gb = s_grays[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx]
+        oa = s_origs[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax]
+        ob = s_origs[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx]
+        ov = oa & ob
+        if int(ov.sum()) < 64:
+            continue
+
+        # 겹침 영역 내부의 평균·대비를 맞춰 노출 차이가 흐름을 끌지 않게 한다
+        ma, sa_std = float(ga[ov].mean()), max(float(ga[ov].std()), 1.0)
+        mb, sb_std = float(gb[ov].mean()), max(float(gb[ov].std()), 1.0)
+        gb_norm = np.clip((gb.astype(np.float32) - mb) * (sa_std / sb_std) + ma, 0, 255).astype(np.uint8)
+        ga_in = ga.copy()
+        gb_in = gb_norm.copy()
+        mean_u8 = int(np.clip(round(ma), 0, 255))
+        ga_in[~ov] = mean_u8
+        gb_in[~ov] = mean_u8
+
+        f_ab = dis.calc(ga_in, gb_in, None)
+        f_ba = dis.calc(gb_in, ga_in, None)
+
+        yy_r, xx_r = np.mgrid[0:rh, 0:rw].astype(np.float32)
+        fx, fy = f_ab[..., 0], f_ab[..., 1]
+        mag = np.hypot(fx, fy)
+
+        bwx = cv2.remap(f_ba[..., 0], xx_r + fx, yy_r + fy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        bwy = cv2.remap(f_ba[..., 1], xx_r + fx, yy_r + fy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        fb_err = np.hypot(fx + bwx, fy + bwy)
+
+        ga_mid = cv2.remap(ga_in, xx_r - 0.5 * fx, yy_r - 0.5 * fy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        gb_mid = cv2.remap(gb_in, xx_r + 0.5 * fx, yy_r + 0.5 * fy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        err_before = np.abs(ga_in.astype(np.float32) - gb_in.astype(np.float32))
+        err_after = np.abs(ga_mid.astype(np.float32) - gb_mid.astype(np.float32))
+        in_a = cv2.remap(oa.astype(np.float32), xx_r - 0.5 * fx, yy_r - 0.5 * fy, cv2.INTER_LINEAR) > 0.9
+        in_b = cv2.remap(ob.astype(np.float32), xx_r + 0.5 * fx, yy_r + 0.5 * fy, cv2.INTER_LINEAR) > 0.9
+
+        # 매끈한 하늘 표류와 움직이는 사람(가려짐)을 함께 배제하는 4중 검증
+        good = (ov & in_a & in_b
+                & (mag <= max_shift)
+                & (fb_err <= np.maximum(2.5, 0.25 * mag))
+                & (err_after <= 28.0)
+                & ((mag < 1.5) | ((err_before - err_after >= 1.0) & (err_after <= err_before * 0.75))))
+        if int(good.sum()) < 20:
+            continue
+
+        conf = good.astype(np.float32) * np.exp(-0.5 * (fb_err / 2.2) ** 2) * np.exp(-0.5 * (err_after / 16.0) ** 2)
+        s_mask = np.zeros((rh, rw), np.uint8)
+        s_mask[np.clip(pts[:, 1] - ry0, 0, rh - 1), np.clip(pts[:, 0] - rx0, 0, rw - 1)] = 255
+        s_strip = cv2.dilate(s_mask, strip_kern) > 0
+
+        c_s = cv2.GaussianBlur(conf, (7, 7), 0)
+        fx_s = cv2.GaussianBlur(fx * conf, (7, 7), 0) / np.maximum(c_s, 1e-6)
+        fy_s = cv2.GaussianBlur(fy * conf, (7, 7), 0) / np.maximum(c_s, 1e-6)
+        w_strip = np.where(s_strip & (c_s > 0.04), c_s, 0.0).astype(np.float32)
+
+        acc_x[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax] += (-0.5 * fx_s) * w_strip
+        acc_y[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax] += (-0.5 * fy_s) * w_strip
+        acc_w[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax] += w_strip
+        seam_bin[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax] |= s_mask
+
+        acc_x[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx] += (0.5 * fx_s) * w_strip
+        acc_y[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx] += (0.5 * fy_s) * w_strip
+        acc_w[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx] += w_strip
+        seam_bin[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx] |= s_mask
+
+    warps: dict[int, SeamWarp] = {}
+    sigma = max(4.0, band_px * 0.45)
+    sigma_lo = max(2.0, sigma * 0.22)
+    for k, p in enumerate(patches):
+        if not seam_bin[k].any() or float(acc_w[k].max()) < 1e-4:
+            continue
+        wb = cv2.GaussianBlur(acc_w[k], (0, 0), sigma)
+        fx = cv2.GaussianBlur(acc_x[k], (0, 0), sigma) / np.maximum(wb, 1e-5)
+        fy = cv2.GaussianBlur(acc_y[k], (0, 0), sigma) / np.maximum(wb, 1e-5)
+
+        wb_lo = cv2.GaussianBlur(acc_w[k], (0, 0), sigma_lo)
+        fx_lo = cv2.GaussianBlur(acc_x[k], (0, 0), sigma_lo) / np.maximum(wb_lo, 1e-5)
+        fy_lo = cv2.GaussianBlur(acc_y[k], (0, 0), sigma_lo) / np.maximum(wb_lo, 1e-5)
+        alpha_lo = np.clip(wb_lo / (wb_lo + 0.02), 0.0, 1.0)
+        fx = alpha_lo * fx_lo + (1.0 - alpha_lo) * fx
+        fy = alpha_lo * fy_lo + (1.0 - alpha_lo) * fy
+
+        support = np.clip(wb / 0.005, 0.0, 1.0)
+        d_seam = cv2.distanceTransform((seam_bin[k] == 0).astype(np.uint8), cv2.DIST_L2, 3)
+        decay = 0.5 * (1.0 + np.cos(np.pi * np.clip(d_seam / band_px, 0.0, 1.0)))
+
+        fx *= decay * support
+        fy *= decay * support
+        d_edge = cv2.distanceTransform(s_origs[k].astype(np.uint8), cv2.DIST_L2, 3)
+        edge_ok = np.clip((d_edge - 1.0) / np.maximum(np.hypot(fx, fy), 1.0), 0.0, 1.0)
+        fx *= edge_ok
+        fy *= edge_ok
+
+        for _ in range(5):
+            jxx = 1.0 + np.gradient(fx, axis=1)
+            jyy = 1.0 + np.gradient(fy, axis=0)
+            jxy = np.gradient(fx, axis=0)
+            jyx = np.gradient(fy, axis=1)
+            if float((jxx * jyy - jxy * jyx).min()) >= 0.30:
+                break
+            fx = cv2.GaussianBlur(fx, (0, 0), 3.0) * 0.88
+            fy = cv2.GaussianBlur(fy, (0, 0), 3.0) * 0.88
+
+        fx_ref = (fx / scale).astype(np.float32)
+        fy_ref = (fy / scale).astype(np.float32)
+        if float(np.hypot(fx_ref, fy_ref).max()) < 0.25:
+            continue
+        ph, pw = p.image.shape[:2]
+        warps[p.image_id] = SeamWarp(
+            dx=fx_ref,
+            dy=fy_ref,
+            corner=p.corner,
+            ref_size=(pw, ph),
+        )
+    return warps
+
+
+def apply_seam_warp(img: np.ndarray, orig_mask: np.ndarray,
+                    corner: tuple[int, int], sw: SeamWarp,
+                    coord_scale: float = 1.0, interp: int = cv2.INTER_LINEAR,
+                    max_disp_px: float = 0.0) -> np.ndarray:
+    """계산된 시차 보정 변위 필드를 미리보기 패치 또는 최종 타일 조각에 적용한다."""
+    h, w = img.shape[:2]
+    if h < 1 or w < 1 or coord_scale <= 1e-9:
+        return img
+    sw_h, sw_w = sw.dx.shape[:2]
+    ref_w, ref_h = sw.ref_size
+    if sw_w < 1 or sw_h < 1 or ref_w < 1 or ref_h < 1:
+        return img
+
+    sx = (sw_w / ref_w) * coord_scale
+    sy = (sw_h / ref_h) * coord_scale
+    tx0 = (corner[0] * coord_scale - sw.corner[0]) * (sw_w / ref_w)
+    ty0 = (corner[1] * coord_scale - sw.corner[1]) * (sw_h / ref_h)
+    M_inv = np.array([[sx, 0.0, tx0], [0.0, sy, ty0]], np.float32)
+    flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+
+    dx_t = cv2.warpAffine(sw.dx, M_inv, (w, h), flags=flags,
+                          borderMode=cv2.BORDER_CONSTANT, borderValue=0.0) / coord_scale
+    dy_t = cv2.warpAffine(sw.dy, M_inv, (w, h), flags=flags,
+                          borderMode=cv2.BORDER_CONSTANT, borderValue=0.0) / coord_scale
+
+    mag = np.hypot(dx_t, dy_t)
+    if max_disp_px > 0.0:
+        over = mag > max_disp_px
+        if over.any():
+            scale_clamp = max_disp_px / np.maximum(mag[over], 1e-6)
+            dx_t[over] *= scale_clamp
+            dy_t[over] *= scale_clamp
+            mag = np.hypot(dx_t, dy_t)
+
+    if float(mag.max()) < 0.1:
+        return img
+
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    map_x = xx + dx_t
+    map_y = yy + dy_t
+    if orig_mask.size == h * w and not orig_mask.all():
+        alpha = cv2.remap((orig_mask > 0).astype(np.float32), map_x, map_y,
+                          cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+        edge = alpha < 0.99
+        if edge.any():
+            pull = np.clip((alpha[edge] - 0.5) * 2.0, 0.0, 1.0)
+            dx_t[edge] *= pull
+            dy_t[edge] *= pull
+            map_x = xx + dx_t
+            map_y = yy + dy_t
+
+    return cv2.remap(img, map_x, map_y, interp, borderMode=cv2.BORDER_REPLICATE)
 
 
 # OpenCV 5 의 Python 바인딩에서 VoronoiSeamFinder 와 NoSeamFinder 는 find()
