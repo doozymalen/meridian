@@ -370,7 +370,8 @@ def _assign_clean_owners(patches: list[Patch], score_maps: list[np.ndarray],
 
 def distance_partition(patches: list[Patch], canvas: tuple[int, int, int, int],
                        work_scale: float = 0.35, wrap_width: int = 0,
-                       corridor: float = 0.0) -> None:
+                       corridor: float = 0.0,
+                       equirect_lat_spec: tuple[float, float] | None = None) -> None:
     """각 화소를 '자기 안쪽 깊숙이 있는' 사진에게 준다.
 
     천정이나 바닥처럼 모든 사진의 가장자리가 한데 모이는 곳에서는, 쌍끼리
@@ -379,7 +380,9 @@ def distance_partition(patches: list[Patch], canvas: tuple[int, int, int, int],
 
     corridor > 0 을 주면 보로노이 경계 안팎의 넉넉한 회랑(예: 0.45)을 남겨
     후속 DP/GraphCut 이 바닥 타일·건물 경계를 피해 최적의 이음선을 고를 수
-    있게 한다. corridor <= 0 이면 깨끗한 단일 소유자 분할로 마무리한다.
+    있게 한다. equirect_lat_spec 이 주어지면 극점(삼각대·천저) 근처에서
+    회랑 폭을 좁혀 비스듬한 가장자리 사진이 중앙을 끌고 다니지 못하게 한다.
+    corridor <= 0 이면 깨끗한 단일 소유자 분할로 마무리한다.
     """
     if len(patches) < 2:
         return
@@ -428,7 +431,14 @@ def distance_partition(patches: list[Patch], canvas: tuple[int, int, int, int],
         best_i[win] = k
 
     if corridor > 0.0:
-        thresh = best_d * float(np.clip(1.0 - corridor, 0.05, 0.99))
+        pw_row = (_polar_weights_1d(sh, y0, ch, equirect_lat_spec, lat_start=62.0, lat_end=76.0)
+                  if equirect_lat_spec is not None else None)
+        if pw_row is not None:
+            base_corr = min(float(corridor), 0.06)
+            eff_corr = (base_corr + (float(corridor) - base_corr) * pw_row)[:, None]
+            thresh = best_d * np.clip(1.0 - eff_corr, 0.05, 0.99)
+        else:
+            thresh = best_d * float(np.clip(1.0 - corridor, 0.05, 0.99))
         for k, p in enumerate(patches):
             if dists[k] is None:
                 p.mask[:] = 0
@@ -691,7 +701,8 @@ def _fit_tps_field(src_pts: np.ndarray, shifts: np.ndarray,
                    rw: int, rh: int, max_shift: float) -> tuple[np.ndarray, np.ndarray] | None:
     """SIFT 인라이어 변위를 국소 지지 감쇠가 붙은 박판 스플라인(TPS) 초기장으로 보간한다."""
     try:
-        rbf = RBFInterpolator(src_pts, shifts, kernel="thin_plate_spline", smoothing=60.0)
+        smooth = float(np.clip(1.5 * len(src_pts), 8.0, 25.0))
+        rbf = RBFInterpolator(src_pts, shifts, kernel="thin_plate_spline", smoothing=smooth)
         gh, gw = max(8, rh // 8), max(8, rw // 8)
         gy, gx = np.meshgrid(np.linspace(0.0, rh - 1.0, gh, dtype=np.float32),
                              np.linspace(0.0, rw - 1.0, gw, dtype=np.float32), indexing="ij")
@@ -716,8 +727,10 @@ def _fit_tps_field(src_pts: np.ndarray, shifts: np.ndarray,
 
 
 def _polar_weights_1d(sh: int, y0_canvas: int, ch_canvas: int,
-                      equirect_lat_spec: tuple[float, float] | None) -> np.ndarray | None:
-    """정방형도법(equirect) 극점(|위도| 55~66도 이상) 근처에서 횡변위를 부드럽게 감쇠시킨다."""
+                      equirect_lat_spec: tuple[float, float] | None,
+                      lat_start: float = 65.0,
+                      lat_end: float = 76.0) -> np.ndarray | None:
+    """정방형도법(equirect) 극점(|위도| lat_start..lat_end 도) 근처에서 횡변위를 부드럽게 감쇠시킨다."""
     if equirect_lat_spec is None or sh <= 0 or ch_canvas <= 0:
         return None
     y_equator, px_per_rad = equirect_lat_spec
@@ -725,26 +738,33 @@ def _polar_weights_1d(sh: int, y0_canvas: int, ch_canvas: int,
         return None
     y_full = y0_canvas + (np.arange(sh, dtype=np.float32) + 0.5) * (ch_canvas / float(sh))
     abs_lat_deg = np.degrees(np.abs((y_full - y_equator) / px_per_rad))
-    t = np.clip((abs_lat_deg - 55.0) / 11.0, 0.0, 1.0)
+    span = max(1.0, float(lat_end - lat_start))
+    t = np.clip((abs_lat_deg - float(lat_start)) / span, 0.0, 1.0)
     return (1.0 - (3.0 * t * t - 2.0 * t * t * t)).astype(np.float32)
 
 
 def _enforce_smooth_warp(fx: np.ndarray, fy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """미분동형사상(detJ >= 0.45)과 전단 상한(<= 0.55)을 만족할 때까지 변위장을 부드럽게 다듬는다."""
-    for _ in range(6):
+    """미분동형사상(detJ >= 0.42)과 전단 상한(<= 0.58)을 국소 영역만 골라 부드럽게 다듬는다."""
+    if fx.shape[0] < 2 or fx.shape[1] < 2:
+        return fx, fy
+    for _ in range(8):
         jxx = 1.0 + np.gradient(fx, axis=1)
         jyy = 1.0 + np.gradient(fy, axis=0)
         jxy = np.gradient(fx, axis=0)
         jyx = np.gradient(fy, axis=1)
-        det_min = float((jxx * jyy - jxy * jyx).min())
-        shear_max = max(float(np.abs(jxx - 1.0).max()),
-                        float(np.abs(jyy - 1.0).max()),
-                        float(np.abs(jxy).max()),
-                        float(np.abs(jyx).max()))
-        if det_min >= 0.45 and shear_max <= 0.55:
+        det_j = jxx * jyy - jxy * jyx
+        local_shear = np.maximum(
+            np.maximum(np.abs(jxx - 1.0), np.abs(jyy - 1.0)),
+            np.maximum(np.abs(jxy), np.abs(jyx)),
+        )
+        bad = (det_j < 0.42) | (local_shear > 0.58)
+        if not bad.any():
             break
-        fx = cv2.GaussianBlur(fx, (0, 0), 3.0) * 0.88
-        fy = cv2.GaussianBlur(fy, (0, 0), 3.0) * 0.88
+        m_bad = np.clip(cv2.GaussianBlur(bad.astype(np.float32), (0, 0), 5.0) * 3.0, 0.0, 1.0)
+        fx_s = cv2.GaussianBlur(fx, (0, 0), 3.0) * 0.85
+        fy_s = cv2.GaussianBlur(fy, (0, 0), 3.0) * 0.85
+        fx = fx * (1.0 - m_bad) + fx_s * m_bad
+        fy = fy * (1.0 - m_bad) + fy_s * m_bad
     return fx, fy
 
 
@@ -755,7 +775,7 @@ def _compute_warp_pass(patches: list[Patch], orig_masks: list[np.ndarray],
                        band_frac: float = 0.22,
                        equirect_lat_spec: tuple[float, float] | None = None
                        ) -> dict[int, tuple[np.ndarray, np.ndarray, float, np.ndarray]]:
-    """한 번의 하이브리드(SIFT-TPS + 국소정규화 DIS + 원색 검증) 패스로 패치별 연속 변위장을 계산한다."""
+    """한 번의 하이브리드(SIFT-TPS + 풀해상도 DIS + 국소원색 검증 + 대칭 중점 누적) 패스로 변위장을 구한다."""
     x0, y0, cw, ch = canvas
     scale = min(1.0, float(work_max_dim) / max(cw, ch))
     sw, sh = max(16, round(cw * scale)), max(16, round(ch * scale))
@@ -832,7 +852,6 @@ def _compute_warp_pass(patches: list[Patch], orig_masks: list[np.ndarray],
     seam_bin = [np.zeros((b[3], b[2]), np.uint8) for b in s_boxes]
 
     pad_roi = int(np.ceil(max_shift * 1.3)) + 20
-    strip_kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
 
     def _solve_pair(item):
         (a_id, b_id), chunks = item
@@ -855,18 +874,29 @@ def _compute_warp_pass(patches: list[Patch], orig_masks: list[np.ndarray],
             if float(pw_roi.max()) < 0.02:
                 return None
 
-        ga = s_norms[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax]
-        gb = s_norms[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx]
         oa = s_origs[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax]
         ob = s_origs[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx]
         ov = oa & ob
         if int(ov.sum()) < 64:
             return None
 
+        s_mask = np.zeros((rh, rw), np.uint8)
+        s_mask[np.clip(pts[:, 1] - ry0, 0, rh - 1), np.clip(pts[:, 0] - rx0, 0, rw - 1)] = 255
+        d_s = cv2.distanceTransform((s_mask == 0).astype(np.uint8), cv2.DIST_L2, 3)
+        strip_w = np.where(d_s <= 22.0, np.exp(-0.5 * (d_s / 9.0) ** 2), 0.0).astype(np.float32)
+
+        ga = s_norms[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax]
+        gb = s_norms[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx]
+        err_before_p = cv2.GaussianBlur(np.abs(ga.astype(np.float32) - gb.astype(np.float32)), (5, 5), 1.0)
+        if not use_sift:
+            near = (d_s <= 10.0) & ov
+            if near.any() and float(np.percentile(err_before_p[near], 95)) < 6.0:
+                return None
+
         dis_local = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
         try:
-            dis_local.setFinestScale(1)
-            dis_local.setVariationalRefinementIterations(3)
+            dis_local.setFinestScale(0)
+            dis_local.setVariationalRefinementIterations(4)
         except AttributeError:
             pass
         bf_local = cv2.BFMatcher(cv2.NORM_L2) if use_sift else None
@@ -929,113 +959,158 @@ def _compute_warp_pass(patches: list[Patch], orig_masks: list[np.ndarray],
         f_ab = run_flow(ga, gb, ov, init_ab)
         f_ba = run_flow(gb, ga, ov, init_ba)
 
-        yy_r, xx_r = np.mgrid[0:rh, 0:rw].astype(np.float32)
-        fx = f_ab[..., 0].astype(np.float32)
-        fy = f_ab[..., 1].astype(np.float32)
-        mag = np.hypot(fx, fy)
-        bwx = cv2.remap(f_ba[..., 0], xx_r + fx, yy_r + fy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        bwy = cv2.remap(f_ba[..., 1], xx_r + fx, yy_r + fy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        fb_err = np.hypot(fx + bwx, fy + bwy)
-
-        # 여유 공간 비대칭 분할: 한쪽 마스크 경계에 가까우면 반대쪽 사진이 더 많이 당겨서 1.0*f 합을 지킨다
-        oa_f = oa.astype(np.float32)
-        ob_f = ob.astype(np.float32)
-        share_a = np.full((rh, rw), 0.5, np.float32)
-        in_a = cv2.remap(oa_f, xx_r - 0.5 * fx, yy_r - 0.5 * fy, cv2.INTER_LINEAR,
-                         borderMode=cv2.BORDER_CONSTANT, borderValue=0.0) > 0.9
-        in_b = cv2.remap(ob_f, xx_r + 0.5 * fx, yy_r + 0.5 * fy, cv2.INTER_LINEAR,
-                         borderMode=cv2.BORDER_CONSTANT, borderValue=0.0) > 0.9
-        need_fix_a = ov & (~in_a) & in_b
-        need_fix_b = ov & in_a & (~in_b)
-        for cand_sa in (0.25, 0.10, 0.0):
-            if need_fix_a.any():
-                ia_c = cv2.remap(oa_f, xx_r - cand_sa * fx, yy_r - cand_sa * fy, cv2.INTER_LINEAR,
-                                 borderMode=cv2.BORDER_CONSTANT, borderValue=0.0) > 0.9
-                ib_c = cv2.remap(ob_f, xx_r + (1.0 - cand_sa) * fx, yy_r + (1.0 - cand_sa) * fy,
-                                 cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0) > 0.9
-                ok_c = need_fix_a & ia_c & ib_c
-                share_a[ok_c] = cand_sa
-                need_fix_a[ok_c] = False
-            if need_fix_b.any():
-                sa_b = 1.0 - cand_sa
-                ia_c = cv2.remap(oa_f, xx_r - sa_b * fx, yy_r - sa_b * fy, cv2.INTER_LINEAR,
-                                 borderMode=cv2.BORDER_CONSTANT, borderValue=0.0) > 0.9
-                ib_c = cv2.remap(ob_f, xx_r + cand_sa * fx, yy_r + cand_sa * fy, cv2.INTER_LINEAR,
-                                 borderMode=cv2.BORDER_CONSTANT, borderValue=0.0) > 0.9
-                ok_c = need_fix_b & ia_c & ib_c
-                share_a[ok_c] = sa_b
-                need_fix_b[ok_c] = False
-        share_b = (1.0 - share_a).astype(np.float32)
-
-        in_a = cv2.remap(oa_f, xx_r - share_a * fx, yy_r - share_a * fy, cv2.INTER_LINEAR,
-                         borderMode=cv2.BORDER_CONSTANT, borderValue=0.0) > 0.9
-        in_b = cv2.remap(ob_f, xx_r + share_b * fx, yy_r + share_b * fy, cv2.INTER_LINEAR,
-                         borderMode=cv2.BORDER_CONSTANT, borderValue=0.0) > 0.9
-        ga_mid = cv2.remap(ga, xx_r - share_a * fx, yy_r - share_a * fy, cv2.INTER_LINEAR,
-                           borderMode=cv2.BORDER_REPLICATE)
-        gb_mid = cv2.remap(gb, xx_r + share_b * fx, yy_r + share_b * fy, cv2.INTER_LINEAR,
-                           borderMode=cv2.BORDER_REPLICATE)
-        err_before = np.abs(ga.astype(np.float32) - gb.astype(np.float32))
-        err_after = np.abs(ga_mid.astype(np.float32) - gb_mid.astype(np.float32))
-
-        # 원색 일관성 검증: 삼각대(검정)를 회색 바닥이나 푸른 하늘 위로 끌어다 붙이는 오매칭 차단
+        # 국소 저주파 게인 평탄화로 양지·음지 경계에서도 원색 일관성을 정확히 검증한다
         ia = s_bgrs[a_id][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax]
         ib = s_bgrs[b_id][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx]
-        med_a = np.median(ia[ov], axis=0)
-        med_b = np.median(ib[ov], axis=0)
-        g_b = np.clip(med_a / np.maximum(med_b, 8.0), 0.65, 1.55).astype(np.float32)
-        ib_eq = np.clip(ib * g_b[None, None, :], 0.0, 255.0)
-        ia_mid = cv2.remap(ia, xx_r - share_a * fx, yy_r - share_a * fy, cv2.INTER_LINEAR,
-                           borderMode=cv2.BORDER_REPLICATE)
-        ib_mid = cv2.remap(ib_eq, xx_r + share_b * fx, yy_r + share_b * fy, cv2.INTER_LINEAR,
-                           borderMode=cv2.BORDER_REPLICATE)
-        raw_before = np.abs(ia - ib_eq).mean(axis=2)
-        raw_after = np.abs(ia_mid - ib_mid).mean(axis=2)
-        raw_ok = ((raw_after <= 26.0)
-                  & ((mag < 1.5)
-                     | ((raw_after <= raw_before + 2.5)
-                        & ((raw_after <= raw_before * 0.85 + 2.0) | (raw_before <= 10.0)))))
+        ov_f = ov.astype(np.float32)
+        w_lf = np.maximum(cv2.GaussianBlur(ov_f, (0, 0), 28.0), 1e-4)[..., None]
+        la = cv2.GaussianBlur(ia * ov_f[..., None], (0, 0), 28.0) / w_lf
+        lb = cv2.GaussianBlur(ib * ov_f[..., None], (0, 0), 28.0) / w_lf
+        g_loc = np.clip(la / np.maximum(lb, 10.0), 0.70, 1.45).astype(np.float32)
+        ib_eq = np.clip(ib * g_loc, 0.0, 255.0)
+        raw_before_p = cv2.GaussianBlur(np.abs(ia - ib_eq).mean(axis=2), (5, 5), 1.0)
 
-        good = (ov & in_a & in_b
-                & (mag <= max_shift)
-                & (fb_err <= np.maximum(3.0, 0.20 * mag))
-                & (err_after <= 28.0)
-                & raw_ok
-                & ((mag < 0.25)
-                   | ((mag < 1.5) & (err_before >= 4.5) & (err_before - err_after >= 1.8) & (err_after <= err_before * 0.75))
-                   | ((err_before >= 6.0) & (err_before - err_after >= 3.5) & (err_after <= err_before * 0.72))))
-        if int(good.sum()) < 16:
+        yy_r, xx_r = np.mgrid[0:rh, 0:rw].astype(np.float32)
+        oa_f = ov_f if False else oa.astype(np.float32)
+        ob_f = ob.astype(np.float32)
+
+        def _eval_dir(g_src: np.ndarray, g_dst: np.ndarray,
+                      i_src: np.ndarray, i_dst: np.ndarray,
+                      o_dst_f: np.ndarray, f_fwd: np.ndarray, f_bwd: np.ndarray):
+            fx_d = f_fwd[..., 0].astype(np.float32)
+            fy_d = f_fwd[..., 1].astype(np.float32)
+            mag_d = np.hypot(fx_d, fy_d)
+            tx, ty = xx_r + fx_d, yy_r + fy_d
+            in_end = cv2.remap(o_dst_f, tx, ty, cv2.INTER_LINEAR,
+                               borderMode=cv2.BORDER_CONSTANT, borderValue=0.0) > 0.9
+            bwx = cv2.remap(f_bwd[..., 0], tx, ty, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            bwy = cv2.remap(f_bwd[..., 1], tx, ty, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            fb_d = np.hypot(fx_d + bwx, fy_d + bwy)
+            g_w = cv2.remap(g_dst, tx, ty, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            i_w = cv2.remap(i_dst, tx, ty, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            ea_p = cv2.GaussianBlur(np.abs(g_src.astype(np.float32) - g_w.astype(np.float32)), (5, 5), 1.0)
+            ra_p = cv2.GaussianBlur(np.abs(i_src - i_w).mean(axis=2), (5, 5), 1.0)
+            raw_ok_d = (
+                (ra_p <= 24.0)
+                & ((mag_d < 1.2)
+                   | ((ra_p <= raw_before_p + 2.0)
+                      & ((ra_p <= raw_before_p * 0.88 + 1.5) | (raw_before_p <= 12.0))))
+            )
+            good_d = (
+                ov & in_end
+                & (mag_d <= max_shift)
+                & (fb_d <= np.maximum(3.0, 0.22 * mag_d))
+                & (ea_p <= 26.0)
+                & raw_ok_d
+                & ((mag_d < 0.25)
+                   | ((mag_d < 1.5) & (err_before_p >= 3.5)
+                      & (err_before_p - ea_p >= 1.4) & (ea_p <= err_before_p * 0.78))
+                   | ((err_before_p >= 4.5)
+                      & (err_before_p - ea_p >= 2.2) & (ea_p <= err_before_p * 0.75)))
+            )
+            conf_d = (
+                good_d.astype(np.float32)
+                * np.exp(-0.5 * (fb_d / 3.2) ** 2)
+                * np.exp(-0.5 * (ea_p / 16.0) ** 2)
+                * np.exp(-0.5 * (ra_p / 14.0) ** 2)
+            )
+            if pw_roi is not None:
+                conf_d *= pw_roi
+            return fx_d, fy_d, mag_d, fb_d, good_d, conf_d
+
+        fx_ab, fy_ab, mag_ab, fb_ab, good_ab, conf_ab = _eval_dir(ga, gb, ia, ib_eq, ob_f, f_ab, f_ba)
+        fx_ba, fy_ba, _, _, good_ba, conf_ba = _eval_dir(gb, ga, ib_eq, ia, oa_f, f_ba, f_ab)
+        if int(good_ab.sum()) + int(good_ba.sum()) < 24:
             return None
 
-        conf = (good.astype(np.float32)
-                * np.exp(-0.5 * (fb_err / 3.2) ** 2)
-                * np.exp(-0.5 * (err_after / 18.0) ** 2)
-                * np.exp(-0.5 * (raw_after / 14.0) ** 2))
-        if pw_roi is not None:
-            conf *= pw_roi
+        sum_xa = np.zeros((rh, rw), np.float32)
+        sum_ya = np.zeros((rh, rw), np.float32)
+        sum_xb = np.zeros((rh, rw), np.float32)
+        sum_yb = np.zeros((rh, rw), np.float32)
+        sum_w = np.zeros((rh, rw), np.float32)
 
-        s_mask = np.zeros((rh, rw), np.uint8)
-        s_mask[np.clip(pts[:, 1] - ry0, 0, rh - 1), np.clip(pts[:, 0] - rx0, 0, rw - 1)] = 255
-        s_strip = cv2.dilate(s_mask, strip_kern) > 0
+        def _deposit_dir(conf_d: np.ndarray, fx_d: np.ndarray, fy_d: np.ndarray, src_is_a: bool) -> None:
+            ys_s, xs_s = np.where(conf_d > 0.03)
+            if len(xs_s) == 0:
+                return
+            xs_f = xs_s.astype(np.float32)
+            ys_f = ys_s.astype(np.float32)
+            fxs = fx_d[ys_s, xs_s]
+            fys = fy_d[ys_s, xs_s]
+            cs = conf_d[ys_s, xs_s]
+            s_self = np.full(len(xs_s), 0.5, np.float32)
+            mx = xs_f + s_self * fxs
+            my = ys_f + s_self * fys
+            xm = np.clip(np.round(mx).astype(np.int32), 0, rw - 1)
+            ym = np.clip(np.round(my).astype(np.int32), 0, rh - 1)
+            in_b = (mx >= -0.49) & (mx <= rw - 0.51) & (my >= -0.49) & (my <= rh - 0.51)
+            need = (~in_b) | (~ov[ym, xm])
+            for cand_s in (0.25, 0.75, 0.10, 0.90, 0.0):
+                if not need.any():
+                    break
+                mx_c = xs_f[need] + cand_s * fxs[need]
+                my_c = ys_f[need] + cand_s * fys[need]
+                xm_c = np.clip(np.round(mx_c).astype(np.int32), 0, rw - 1)
+                ym_c = np.clip(np.round(my_c).astype(np.int32), 0, rh - 1)
+                ok_c = ((mx_c >= -0.49) & (mx_c <= rw - 0.51)
+                        & (my_c >= -0.49) & (my_c <= rh - 0.51) & ov[ym_c, xm_c])
+                if ok_c.any():
+                    idx_u = np.flatnonzero(need)[ok_c]
+                    s_self[idx_u] = cand_s
+                    xm[idx_u] = xm_c[ok_c]
+                    ym[idx_u] = ym_c[ok_c]
+                    need[idx_u] = False
+            w = 0.5 * cs * strip_w[ym, xm]
+            nz = w > 0.0
+            if not nz.any():
+                return
+            w = w[nz]
+            s_nz = s_self[nz]
+            fx_nz = fxs[nz]
+            fy_nz = fys[nz]
+            flat = ym[nz].astype(np.int64) * rw + xm[nz].astype(np.int64)
+            if src_is_a:
+                dx_a, dy_a = -s_nz * fx_nz, -s_nz * fy_nz
+                dx_b, dy_b = (1.0 - s_nz) * fx_nz, (1.0 - s_nz) * fy_nz
+            else:
+                dx_a, dy_a = (1.0 - s_nz) * fx_nz, (1.0 - s_nz) * fy_nz
+                dx_b, dy_b = -s_nz * fx_nz, -s_nz * fy_nz
+            sum_xa[:] += np.bincount(flat, weights=dx_a * w, minlength=rh * rw).reshape(rh, rw)
+            sum_ya[:] += np.bincount(flat, weights=dy_a * w, minlength=rh * rw).reshape(rh, rw)
+            sum_xb[:] += np.bincount(flat, weights=dx_b * w, minlength=rh * rw).reshape(rh, rw)
+            sum_yb[:] += np.bincount(flat, weights=dy_b * w, minlength=rh * rw).reshape(rh, rw)
+            sum_w[:] += np.bincount(flat, weights=w, minlength=rh * rw).reshape(rh, rw)
 
-        c_s = cv2.GaussianBlur(conf, (5, 5), 0)
-        fx_a_s = cv2.GaussianBlur((-share_a * fx) * conf, (5, 5), 0) / np.maximum(c_s, 1e-6)
-        fy_a_s = cv2.GaussianBlur((-share_a * fy) * conf, (5, 5), 0) / np.maximum(c_s, 1e-6)
-        fx_b_s = cv2.GaussianBlur((share_b * fx) * conf, (5, 5), 0) / np.maximum(c_s, 1e-6)
-        fy_b_s = cv2.GaussianBlur((share_b * fy) * conf, (5, 5), 0) / np.maximum(c_s, 1e-6)
-        w_strip = np.where(s_strip & (c_s > 0.03), c_s, 0.0).astype(np.float32)
+        _deposit_dir(conf_ab, fx_ab, fy_ab, True)
+        _deposit_dir(conf_ba, fx_ba, fy_ba, False)
 
-        # 이미 잘 맞거나 무늬가 없는 이음선 구간(하늘·원경 건물·극점)에는 0 변위 닻을 두어
-        # 인근 근경 시차 변위가 평탄한 하늘·원경으로 번져 끌려가지 않게 막는다.
-        anchor_0 = np.where(s_strip & ov & (c_s <= 0.03) & (err_before <= 6.0) & (raw_before <= 8.0),
-                            0.90, 0.0).astype(np.float32)
+        c_s = cv2.GaussianBlur(sum_w, (5, 5), 0)
+        active_m = (strip_w > 0.02) & (c_s > 0.02)
+        xa_s = np.where(active_m, cv2.GaussianBlur(sum_xa, (5, 5), 0), 0.0).astype(np.float32)
+        ya_s = np.where(active_m, cv2.GaussianBlur(sum_ya, (5, 5), 0), 0.0).astype(np.float32)
+        xb_s = np.where(active_m, cv2.GaussianBlur(sum_xb, (5, 5), 0), 0.0).astype(np.float32)
+        yb_s = np.where(active_m, cv2.GaussianBlur(sum_yb, (5, 5), 0), 0.0).astype(np.float32)
+        w_strip = np.where(active_m, c_s, 0.0).astype(np.float32)
+
+        # 평탄한 회색 바닥이 아니라 실제로 텍스처가 분명한 원경·건물 글씨 등만 0 변위 닻으로 고정한다
+        lum_a = ia.mean(axis=2)
+        lum_b = ib_eq.mean(axis=2)
+        gxa = cv2.Sobel(lum_a, cv2.CV_32F, 1, 0, ksize=3)
+        gya = cv2.Sobel(lum_a, cv2.CV_32F, 0, 1, ksize=3)
+        gxb = cv2.Sobel(lum_b, cv2.CV_32F, 1, 0, ksize=3)
+        gyb = cv2.Sobel(lum_b, cv2.CV_32F, 0, 1, ksize=3)
+        tex_mag = cv2.GaussianBlur(np.maximum(np.hypot(gxa, gya), np.hypot(gxb, gyb)), (5, 5), 1.0)
+        anchor_0 = np.where(
+            (strip_w > 0.15) & ov & (c_s <= 0.02)
+            & (tex_mag >= 10.0) & (err_before_p <= 6.0) & (raw_before_p <= 8.0)
+            & (mag_ab <= 1.2) & (fb_ab <= 1.8),
+            0.75 * strip_w, 0.0,
+        ).astype(np.float32)
         if pw_roi is not None:
             anchor_0 = np.where((pw_roi < 0.05) & ov, 0.90, anchor_0).astype(np.float32)
         w_tot = w_strip + anchor_0
         return (a_id, b_id, ry0, ry1, rx0, rx1,
-                fx_a_s * w_strip, fy_a_s * w_strip,
-                fx_b_s * w_strip, fy_b_s * w_strip,
-                w_tot, s_mask)
+                xa_s, ya_s, xb_s, yb_s, w_tot, s_mask)
 
     pair_items = list(pairs_coords.items())
     if len(pair_items) > 1:
@@ -1129,7 +1204,7 @@ def compute_seam_warps(patches: list[Patch], orig_masks: list[np.ndarray],
 
     max_d1 = max(float(np.hypot(fx, fy).max()) / sc for fx, fy, sc, _ in f1.values())
     f2: dict[int, tuple[np.ndarray, np.ndarray, float, np.ndarray]] = {}
-    if two_pass and max_d1 >= 3.0:
+    if two_pass and max_d1 >= 2.5:
         p_tmp: list[Patch] = []
         for p, om in zip(patches, orig_masks):
             im = p.image
@@ -1146,7 +1221,7 @@ def compute_seam_warps(patches: list[Patch], orig_masks: list[np.ndarray],
 
         f2 = _compute_warp_pass(p_tmp, orig_masks, canvas, use_sift=False,
                                 work_max_dim=work_max_dim,
-                                max_shift_frac=0.04, band_frac=0.14,
+                                max_shift_frac=0.045, band_frac=0.14,
                                 equirect_lat_spec=equirect_lat_spec)
 
     warps: dict[int, SeamWarp] = {}
@@ -1291,13 +1366,15 @@ def _extrapolate_edges(img: np.ndarray, mask: np.ndarray) -> np.ndarray:
     if mask.all():
         return img
 
-    # 속도를 위해 축소해 인페인팅한 뒤 다시 키운다. 얇은 조각도 살아남도록 AREA 를 쓴다.
-    scale = 0.1
+    # 경계가 뭉개지지 않도록 최대 220px 축소판에서 최근접 마스크를 유지하며 인페인팅한다.
     h, w = img.shape[:2]
-    sh, sw = max(2, int(h * scale)), max(2, int(w * scale))
+    scale = min(0.20, 220.0 / max(1, max(h, w)))
+    sh, sw = max(2, int(round(h * scale))), max(2, int(round(w * scale)))
 
     small_img = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
-    small_mask = cv2.resize(mask, (sw, sh), interpolation=cv2.INTER_AREA) > 0
+    small_mask = cv2.resize(mask, (sw, sh), interpolation=cv2.INTER_NEAREST) > 0
+    if not small_mask.any():
+        small_mask = cv2.resize(mask, (sw, sh), interpolation=cv2.INTER_AREA) > 0
     if not small_mask.any():
         return img
 
@@ -1312,6 +1389,82 @@ def _extrapolate_edges(img: np.ndarray, mask: np.ndarray) -> np.ndarray:
     out = img.copy()
     out[mask == 0] = inpainted_full[mask == 0]
     return out
+
+
+def _ghost_safe_ext_masks(usable_pairs: list[tuple[Patch, np.ndarray | None]],
+                          canvas: tuple[int, int, int, int]) -> list[np.ndarray]:
+    """이음선 바깥 원본 영역(om & ~p.mask) 중 다른 사진과 구조적으로 어긋난 고스트 구간은
+    제외해 멀티밴드 중·고주파 번짐을 막고, 실제로 잘 맞은 인접 객체만 외삽에 보존한다."""
+    x0, y0, cw, ch = canvas
+    scale = min(1.0, 384.0 / max(1, max(cw, ch)))
+    sw, sh = max(4, round(cw * scale)), max(4, round(ch * scale))
+    comp_s = np.zeros((sh, sw, 3), np.uint8)
+    cov_s = np.zeros((sh, sw), bool)
+
+    shrunk_patches: list[tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]]] = []
+    for p, _ in usable_pairs:
+        ph, pw = p.mask.shape[:2]
+        nw, nh = max(1, round(pw * scale)), max(1, round(ph * scale))
+        dx = int(round((p.corner[0] - x0) * scale))
+        dy = int(round((p.corner[1] - y0) * scale))
+        im_s = cv2.resize(p.image, (nw, nh), interpolation=cv2.INTER_AREA)
+        if im_s.ndim == 2:
+            im_s = cv2.cvtColor(im_s, cv2.COLOR_GRAY2BGR)
+        pm_s = cv2.resize(p.mask, (nw, nh), interpolation=cv2.INTER_NEAREST) > 0
+        shrunk_patches.append((im_s, pm_s, (dx, dy, nw, nh)))
+
+        sx0, sy0 = max(0, -dx), max(0, -dy)
+        dx0, dy0 = max(0, dx), max(0, dy)
+        rw = min(nw - sx0, sw - dx0)
+        rh = min(nh - sy0, sh - dy0)
+        if rw > 0 and rh > 0:
+            m = pm_s[sy0:sy0 + rh, sx0:sx0 + rw]
+            if m.any():
+                comp_s[dy0:dy0 + rh, dx0:dx0 + rw][m] = im_s[sy0:sy0 + rh, sx0:sx0 + rw][m]
+                cov_s[dy0:dy0 + rh, dx0:dx0 + rw][m] = True
+
+    kern3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    out_masks: list[np.ndarray] = []
+    for (p, om), (im_s, pm_s, (dx, dy, nw, nh)) in zip(usable_pairs, shrunk_patches):
+        if om is None or om.shape != p.mask.shape:
+            out_masks.append(p.mask)
+            continue
+        sx0, sy0 = max(0, -dx), max(0, -dy)
+        dx0, dy0 = max(0, dx), max(0, dy)
+        rw = min(nw - sx0, sw - dx0)
+        rh = min(nh - sy0, sh - dy0)
+        if rw <= 0 or rh <= 0:
+            out_masks.append(om)
+            continue
+
+        om_s = cv2.resize(om, (nw, nh), interpolation=cv2.INTER_NEAREST) > 0
+        ov_sub = om_s[sy0:sy0 + rh, sx0:sx0 + rw] & cov_s[dy0:dy0 + rh, dx0:dx0 + rw]
+        outside_sub = ov_sub & (~pm_s[sy0:sy0 + rh, sx0:sx0 + rw])
+        if not outside_sub.any():
+            out_masks.append(om)
+            continue
+
+        im_sub = im_s[sy0:sy0 + rh, sx0:sx0 + rw].astype(np.float32)
+        comp_sub = comp_s[dy0:dy0 + rh, dx0:dx0 + rw].astype(np.float32)
+        diff_sub = im_sub - comp_sub
+        ov_f = ov_sub.astype(np.float32)
+        w_lf = np.maximum(cv2.GaussianBlur(ov_f, (0, 0), 12.0), 1e-4)[..., None]
+        lf_diff = cv2.GaussianBlur(diff_sub * ov_f[..., None], (0, 0), 12.0) / w_lf
+        struct_diff = np.abs(diff_sub - lf_diff).mean(axis=2)
+        abs_diff = np.abs(diff_sub).mean(axis=2)
+        ghost_sub = outside_sub & ((struct_diff > 16.0) | (abs_diff > 36.0))
+        if not ghost_sub.any():
+            out_masks.append(om)
+            continue
+
+        ghost_s = np.zeros((nh, nw), np.uint8)
+        ghost_s[sy0:sy0 + rh, sx0:sx0 + rw][ghost_sub] = 255
+        ghost_s = cv2.dilate(ghost_s, kern3)
+        ghost_full = cv2.resize(ghost_s, (p.mask.shape[1], p.mask.shape[0]),
+                                interpolation=cv2.INTER_LINEAR) > 80
+        safe_mask = ((p.mask > 0) | ((om > 0) & (~ghost_full))).astype(np.uint8) * 255
+        out_masks.append(safe_mask)
+    return out_masks
 
 
 def blend(patches: list[Patch], canvas: tuple[int, int, int, int],
@@ -1348,10 +1501,17 @@ def blend(patches: list[Patch], canvas: tuple[int, int, int, int],
             want = num_bands if num_bands > 0 else auto
             blender.setNumBands(min(want, max_bands))
 
+        ext_masks = (_ghost_safe_ext_masks(usable_pairs, canvas)
+                     if (mode == "multiband" and has_orig and len(usable_pairs) > 1)
+                     else None)
+
         blender.prepare((x0, y0, cw, ch))
-        for p, om in usable_pairs:
+        for idx, (p, om) in enumerate(usable_pairs):
             if mode == "multiband":
-                ext_mask = om if (om is not None and om.shape == p.mask.shape) else p.mask
+                if ext_masks is not None:
+                    ext_mask = ext_masks[idx]
+                else:
+                    ext_mask = om if (om is not None and om.shape == p.mask.shape) else p.mask
                 feed_img = _extrapolate_edges(p.image, ext_mask)
             else:
                 feed_img = p.image

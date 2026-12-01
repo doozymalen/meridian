@@ -472,13 +472,14 @@ class _Problem:
             out.append(np.array([d * fa * c.weight]))
 
         if self.n_lens_params >= 4:
+            sc_pen = float(np.sqrt(max(1.0, len(self.pair_cps) / 60.0)))
             for li in self.lens_ids:
                 l = self.lenses[li]
                 r_id = self._r_grid * distort_forward(self._r_grid, l.a, l.b, l.c)
                 slope = np.diff(r_id) / self._dr_grid
                 # 반지름 매핑이 되접히지 않도록 단조성을 지키고, 고차항 (a, c) 폭주를 억제한다.
                 out.append(np.maximum(0.35 - slope, 0.0) * 500.0)
-                out.append(np.array([l.a * 25.0, l.b * 4.0, l.c * 25.0]))
+                out.append(np.array([l.a * 40.0 * sc_pen, l.b * 4.0 * sc_pen, l.c * 40.0 * sc_pen]))
 
         if not out:
             return np.zeros(1)
@@ -595,13 +596,14 @@ def optimize(cps, images: dict[int, ImageParams], lenses: dict[int, Lens],
     per_point = point_errors(prob)
 
     if robust and mode != MODE_POSITION_FOV and len(prob.pair_cps) >= 16 and per_point.size >= 16:
+        p35 = float(np.percentile(per_point, 35))
         med = float(np.median(per_point))
         p90 = float(np.percentile(per_point, 90))
-        if p90 > 6.0 and med < p90 * 0.60:
+        if p90 > 5.0 and p35 < p90 * 0.55:
             x_prev = res.x.copy()
             if finite.any():
                 x_prev[finite] = np.clip(x_prev[finite], lb[finite] + 1e-9, ub[finite] - 1e-9)
-            polish_scale = float(np.clip(med * 1.5, 2.5, 6.0))
+            polish_scale = float(np.clip(p35 * 1.8, 1.8, 4.5))
             res2 = least_squares(
                 prob.residuals, x_prev,
                 bounds=(lb, ub),
@@ -610,14 +612,29 @@ def optimize(cps, images: dict[int, ImageParams], lenses: dict[int, Lens],
                 loss="cauchy",
                 f_scale=polish_scale,
                 x_scale="jac",
-                max_nfev=min(20, max_iter) * (len(x0) + 1),
+                max_nfev=min(24, max_iter) * (len(x0) + 1),
                 ftol=1e-5, xtol=1e-5, gtol=1e-5,
             )
             total_nfev += int(res2.nfev)
             prob.unpack(res2.x)
             errs2 = point_errors(prob)
+            p35_2 = float(np.percentile(errs2, 35)) if errs2.size else p35
             med2 = float(np.median(errs2)) if errs2.size else med
-            if med2 <= med * 1.05:
+
+            n_pairs = len(prob.pair_cps)
+            e_before_p = per_point[:n_pairs]
+            e_after_p = errs2[:n_pairs] if errs2.size >= n_pairs else e_before_p
+            img_ok = True
+            for slot in range(len(prob.img_ids)):
+                sel = (prob._pair_a_slot == slot) | (prob._pair_b_slot == slot)
+                if int(sel.sum()) >= 4:
+                    m_bef = float(np.median(e_before_p[sel]))
+                    m_aft = float(np.median(e_after_p[sel]))
+                    if m_aft > max(m_bef * 1.5, m_bef + 3.0):
+                        img_ok = False
+                        break
+
+            if p35_2 <= p35 * 1.02 and med2 <= med * 1.08 and img_ok:
                 per_point = errs2
                 res = res2
             else:
