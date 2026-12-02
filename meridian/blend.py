@@ -425,6 +425,13 @@ def distance_partition(patches: list[Patch], canvas: tuple[int, int, int, int],
         else:
             dist = cv2.distanceTransform((full > 0).astype(np.uint8), cv2.DIST_L2, 3)
 
+        if equirect_lat_spec is not None:
+            # 등장방형 위/아래 사진은 고위도에서 수평으로 크게 늘어나므로 픽셀 거리를
+            # 각 패치의 최대 깊이로 정규화해 지평선 건물·문구 영역을 빼앗지 않게 한다.
+            dmax = float(dist.max())
+            if dmax > 1e-3:
+                dist = dist / dmax
+
         dists.append(dist if corridor > 0.0 else None)
         win = dist > best_d
         best_d[win] = dist[win]

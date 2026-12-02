@@ -225,8 +225,8 @@ def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
             eq_spec = ((lay.full_h / 2.0, lay.full_w / np.radians(lay.hfov))
                        if (lay.projection == "equirect" and lay.full_w > 0 and lay.hfov > 0)
                        else None)
-            seam_scale = float(np.clip(640.0 / max(canvas[2], canvas[3], 1), 0.25, 0.5))
-            distance_partition(patches, canvas, wrap_width=wrap_w, corridor=0.45,
+            seam_scale = float(np.clip(700.0 / max(canvas[2], canvas[3], 1), 0.25, 0.50))
+            distance_partition(patches, canvas, wrap_width=wrap_w, corridor=0.30,
                                equirect_lat_spec=eq_spec)
             find_seams(patches, project.settings.seam, work_scale=seam_scale,
                        canvas=canvas, wrap_width=wrap_w, orig_masks=orig_masks)
@@ -461,16 +461,16 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
             g_eq_spec = ((guide_lay.full_h / 2.0, guide_lay.full_w / np.radians(guide_lay.hfov))
                          if (guide_lay.projection == "equirect" and guide_lay.full_w > 0 and guide_lay.hfov > 0)
                          else None)
-            g_seam_scale = float(np.clip(640.0 / max(guide_canvas[2], guide_canvas[3], 1), 0.25, 0.45))
+            g_seam_scale = float(np.clip(960.0 / max(guide_canvas[2], guide_canvas[3], 1), 0.25, 0.55))
             distance_partition(gpatches, guide_canvas,
-                               wrap_width=g_wrap_w, corridor=0.45,
+                               wrap_width=g_wrap_w, corridor=0.30,
                                equirect_lat_spec=g_eq_spec)
             find_seams(gpatches, s.seam, work_scale=g_seam_scale,
                        canvas=guide_canvas, wrap_width=g_wrap_w,
                        orig_masks=g_orig_masks)
             seam_warps = compute_seam_warps(gpatches, g_orig_masks,
                                             guide_canvas, wrap_width=g_wrap_w,
-                                            work_max_dim=840,
+                                            work_max_dim=1000,
                                             equirect_lat_spec=g_eq_spec,
                                             two_pass=True)
             if seam_warps:

@@ -525,6 +525,143 @@ class _Problem:
         return S
 
 
+def _horizon_first_ba(
+    prob: "_Problem",
+    cps,
+    initial_lenses: dict[int, Lens],
+    sizes: dict[int, tuple[int, int]],
+    mode: str,
+    max_iter: int,
+    per_point: np.ndarray,
+):
+    """다중 행 파노라마에서 지평선 고리와 렌즈를 먼저 고정한 뒤 위/아래 행을 붙인다.
+
+    위/아래 근경 시차 제어점이 지평선 원경보다 훨씬 많을 때 전체를 한꺼번에
+    번들 조정하면 지평선 건물 정렬과 렌즈 왜곡 계수가 망가진다. 지평선(|pitch|<22도)만으로
+    깨끗한 왜곡·화각·자세를 구하고, 지평선 자세를 ±0.0003 rad 안으로 묶은 상태에서
+    위/아래 사진을 부착한다. 조건이 맞지 않거나 개선되지 않으면 None 을 돌려준다.
+    """
+    if len(prob.img_ids) < 6 or len(prob.pair_cps) < 40:
+        return None
+    st_imgs = straighten(prob.images)
+    h_ids = [i for i in prob.img_ids if abs(np.degrees(st_imgs[i].pitch)) < 22.0]
+    h_set = set(h_ids)
+    other_ids = [i for i in prob.img_ids if i not in h_set]
+    if len(h_ids) < 3 or len(other_ids) < 3:
+        return None
+
+    cps_hh = [c for c in prob.pair_cps if c.img_a in h_set and c.img_b in h_set]
+    if len(cps_hh) < 20:
+        return None
+    covered_h = {c.img_a for c in cps_hh} | {c.img_b for c in cps_hh}
+    if len(covered_h) < max(3, int(0.8 * len(h_ids))):
+        return None
+
+    n_pairs = len(prob.pair_cps)
+    pair_errs = per_point[:n_pairs]
+    hh_mask = np.array([(c.img_a in h_set and c.img_b in h_set) for c in prob.pair_cps], bool)
+    if not hh_mask.any():
+        return None
+    p90_all = float(np.percentile(pair_errs, 90))
+    hh_med = float(np.median(pair_errs[hh_mask]))
+    if not (p90_all > 8.0 and hh_med > 2.2):
+        return None
+
+    # 1단계: 지평선 고리만으로 왜곡/화각/자세를 푼다.
+    h_params = {i: ImageParams(**vars(st_imgs[i])) for i in h_ids}
+    h_lenses = {li: Lens(**vars(l)) for li, l in initial_lenses.items()}
+    h_lens_ids = {h_params[i].lens_id for i in h_ids}
+    for li in h_lens_ids:
+        if li in h_lenses:
+            h_lenses[li].a = 0.0
+            h_lenses[li].b = 0.0
+            h_lenses[li].c = 0.0
+    h_cps = cps_hh + [c for c in prob.line_cps if c.img_a in h_set]
+    h_sizes = {i: sizes[i] for i in h_ids}
+    anchor_h = prob.anchor if prob.anchor in h_set else h_ids[0]
+    resA = optimize(
+        h_cps, h_params, h_lenses, h_sizes,
+        mode=mode, anchor=anchor_h, max_iter=max_iter, robust=True,
+    )
+    if len(resA.per_point) < len(cps_hh):
+        return None
+    hh_med_A = float(np.median(resA.per_point[:len(cps_hh)]))
+    if not np.isfinite(hh_med_A) or hh_med_A >= hh_med * 0.82:
+        return None
+
+    h_straight = straighten(resA.images)
+
+    # 2단계: 지평선 기준 강체 회전 차이를 나머지 행에도 반영한 뒤 렌즈를 고정하고 부착한다.
+    h0 = h_ids[0]
+    R_delta = (
+        rotation_matrix(h_straight[h0].yaw, h_straight[h0].pitch, h_straight[h0].roll)
+        @ rotation_matrix(st_imgs[h0].yaw, st_imgs[h0].pitch, st_imgs[h0].roll).T
+    )
+    b_images: dict[int, ImageParams] = {}
+    for i in h_ids:
+        b_images[i] = ImageParams(**vars(h_straight[i]))
+    for i in other_ids:
+        p_o = ImageParams(**vars(st_imgs[i]))
+        y, pi, r = matrix_to_ypr(R_delta @ rotation_matrix(p_o.yaw, p_o.pitch, p_o.roll))
+        p_o.yaw, p_o.pitch, p_o.roll = y, pi, r
+        b_images[i] = p_o
+
+    b_lenses = {li: Lens(**vars(l)) for li, l in prob.lenses.items()}
+    for li in h_lens_ids:
+        if li in resA.lenses:
+            b_lenses[li] = Lens(**vars(resA.lenses[li]))
+
+    f_ref_B = b_lenses[b_images[h0].lens_id].focal_px(*sizes[h0])
+    probB = _Problem(cps, b_images, b_lenses, sizes, MODE_POSITION, anchor=h0, f_ref=f_ref_B)
+    xB0 = probB.pack()
+    lbB, ubB = probB.bounds()
+    for i in h_ids:
+        slot = probB.img_slots[i] * 3
+        for k in range(3):
+            lbB[slot + k] = xB0[slot + k] - 0.0003
+            ubB[slot + k] = xB0[slot + k] + 0.0003
+
+    n_resB = len(probB.residuals(xB0))
+    SB = probB.sparsity(n_resB, len(xB0))
+    rB1 = least_squares(
+        probB.residuals, xB0,
+        bounds=(lbB, ubB),
+        jac_sparsity=SB,
+        method="trf",
+        loss="soft_l1",
+        f_scale=6.0,
+        x_scale="jac",
+        max_nfev=min(60, max_iter) * (len(xB0) + 1),
+        ftol=1e-5, xtol=1e-5, gtol=1e-5,
+    )
+    rB2 = least_squares(
+        probB.residuals, rB1.x,
+        bounds=(lbB, ubB),
+        jac_sparsity=SB,
+        method="trf",
+        loss="cauchy",
+        f_scale=2.5,
+        x_scale="jac",
+        max_nfev=min(30, max_iter) * (len(xB0) + 1),
+        ftol=1e-5, xtol=1e-5, gtol=1e-5,
+    )
+    probB.unpack(rB2.x)
+    errsB = point_errors(probB)
+    if errsB.size < n_pairs or not np.all(np.isfinite(errsB)):
+        return None
+    hh_med_B = float(np.median(errsB[:n_pairs][hh_mask]))
+    if not np.isfinite(hh_med_B) or hh_med_B >= hh_med * 0.85:
+        return None
+    errsB_p = errsB[:n_pairs]
+    for slot in range(len(probB.img_ids)):
+        sel = (probB._pair_a_slot == slot) | (probB._pair_b_slot == slot)
+        if int(sel.sum()) >= 4 and float(np.median(errsB_p[sel])) > 80.0:
+            return None
+
+    extra_nfev = int(resA.iterations) + int(rB1.nfev) + int(rB2.nfev)
+    return probB, rB2, errsB, extra_nfev
+
+
 def optimize(cps, images: dict[int, ImageParams], lenses: dict[int, Lens],
              sizes: dict[int, tuple[int, int]], mode: str = MODE_POSITION_FOV,
              anchor: int | None = None, max_iter: int = 60,
@@ -534,6 +671,7 @@ def optimize(cps, images: dict[int, ImageParams], lenses: dict[int, Lens],
         raise ValueError("활성화된 이미지가 없습니다")
     if anchor is None or anchor not in images:
         anchor = sorted(images)[0]
+    initial_lenses = {li: Lens(**vars(l)) for li, l in lenses.items()}
     lens0 = lenses[images[anchor].lens_id]
     w0, h0 = sizes[anchor]
     f_ref = lens0.focal_px(w0, h0)
@@ -595,7 +733,19 @@ def optimize(cps, images: dict[int, ImageParams], lenses: dict[int, Lens],
     total_nfev += int(res.nfev)
     per_point = point_errors(prob)
 
-    if robust and mode != MODE_POSITION_FOV and len(prob.pair_cps) >= 16 and per_point.size >= 16:
+    used_hf_ba = False
+    if robust and mode in (MODE_FULL, MODE_EVERYTHING):
+        hf = _horizon_first_ba(prob, cps, initial_lenses, sizes, mode, max_iter, per_point)
+        if hf is not None:
+            probB, rB2, errsB, extra_nfev = hf
+            prob.images = {i: ImageParams(**vars(p)) for i, p in probB.images.items()}
+            prob.lenses = {li: Lens(**vars(l)) for li, l in probB.lenses.items()}
+            res = rB2
+            per_point = errsB
+            total_nfev += extra_nfev
+            used_hf_ba = True
+
+    if not used_hf_ba and robust and mode != MODE_POSITION_FOV and len(prob.pair_cps) >= 16 and per_point.size >= 16:
         p35 = float(np.percentile(per_point, 35))
         med = float(np.median(per_point))
         p90 = float(np.percentile(per_point, 90))
