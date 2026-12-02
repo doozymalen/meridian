@@ -1183,6 +1183,148 @@ def _compute_warp_pass(patches: list[Patch], orig_masks: list[np.ndarray],
     return out_fields
 
 
+def _gate_nonregressing_warps(warps: dict[int, SeamWarp], patches: list[Patch],
+                              orig_masks: list[np.ndarray],
+                              canvas: tuple[int, int, int, int],
+                              work_max_dim: int) -> dict[int, SeamWarp]:
+    """최종 평활화된 워프가 이미 잘 맞은 원경 건물·문구·처마를 악화시키지 않게 걸러낸다."""
+    if not warps or len(patches) < 2:
+        return warps
+    x0, y0, cw, ch = canvas
+    gate_max = min(1600.0, max(float(work_max_dim) * 1.6, 800.0))
+    scale = min(1.0, gate_max / max(cw, ch, 1))
+    sw, sh = max(16, round(cw * scale)), max(16, round(ch * scale))
+
+    owner = np.full((sh, sw), -1, np.int16)
+    s_grays: list[np.ndarray] = []
+    s_origs: list[np.ndarray] = []
+    s_boxes: list[tuple[int, int, int, int]] = []
+    s_fx: dict[int, np.ndarray] = {}
+    s_fy: dict[int, np.ndarray] = {}
+    id_to_k = {pt.image_id: k for k, pt in enumerate(patches)}
+
+    for k, (pt, om) in enumerate(zip(patches, orig_masks)):
+        ph, pw = pt.mask.shape[:2]
+        nw, nh = max(1, round(pw * scale)), max(1, round(ph * scale))
+        dx = int(round((pt.corner[0] - x0) * scale))
+        dy = int(round((pt.corner[1] - y0) * scale))
+        s_boxes.append((dx, dy, nw, nh))
+        im_s = cv2.resize(pt.image, (nw, nh), interpolation=cv2.INTER_AREA)
+        om_s = cv2.resize(om, (nw, nh), interpolation=cv2.INTER_NEAREST)
+        g_raw = cv2.cvtColor(im_s, cv2.COLOR_BGR2GRAY)
+        s_grays.append(_local_norm_gray(g_raw, om_s, sigma=14.0).astype(np.float32))
+        s_origs.append(om_s > 0)
+        sm = cv2.resize(pt.mask, (nw, nh), interpolation=cv2.INTER_NEAREST) > 0
+        sx0, sy0 = max(0, -dx), max(0, -dy)
+        dx0, dy0 = max(0, dx), max(0, dy)
+        rw, rh = min(nw - sx0, sw - dx0), min(nh - sy0, sh - dy0)
+        if rw > 0 and rh > 0:
+            owner[dy0:dy0 + rh, dx0:dx0 + rw][sm[sy0:sy0 + rh, sx0:sx0 + rw]] = k
+        sw_p = warps.get(pt.image_id)
+        if sw_p is not None:
+            s_fx[k] = cv2.resize(sw_p.dx, (nw, nh), interpolation=cv2.INTER_LINEAR) * scale
+            s_fy[k] = cv2.resize(sw_p.dy, (nw, nh), interpolation=cv2.INTER_LINEAR) * scale
+
+    pairs: dict[tuple[int, int], list[np.ndarray]] = {}
+    for o1, o2 in ((owner[:, :-1], owner[:, 1:]), (owner[:-1, :], owner[1:, :])):
+        ys, xs = np.where((o1 >= 0) & (o2 >= 0) & (o1 != o2))
+        if len(ys) == 0:
+            continue
+        a_v, b_v = o1[ys, xs], o2[ys, xs]
+        lo, hi = np.minimum(a_v, b_v), np.maximum(a_v, b_v)
+        for pair in set(zip(lo.tolist(), hi.tolist())):
+            m = (lo == pair[0]) & (hi == pair[1])
+            if pair not in pairs:
+                pairs[pair] = [ys[m], xs[m]]
+            else:
+                pairs[pair][0] = np.concatenate([pairs[pair][0], ys[m]])
+                pairs[pair][1] = np.concatenate([pairs[pair][1], xs[m]])
+
+    keep_maps = {k: np.ones((s_boxes[k][3], s_boxes[k][2]), np.float32) for k in s_fx}
+    strip_rad = max(8, round(min(sw, sh) * 0.025))
+    damp_sigma = max(12.0, strip_rad * 1.6)
+
+    for (ka, kb), (ys, xs) in pairs.items():
+        if ka not in s_fx and kb not in s_fx:
+            continue
+        ax, ay, aw, ah = s_boxes[ka]
+        bx, by, bw, bh = s_boxes[kb]
+        rx0 = max(ax, bx, int(xs.min()) - strip_rad * 2)
+        ry0 = max(ay, by, int(ys.min()) - strip_rad * 2)
+        rx1 = min(ax + aw, bx + bw, int(xs.max()) + strip_rad * 2 + 1)
+        ry1 = min(ay + ah, by + bh, int(ys.max()) + strip_rad * 2 + 1)
+        rw, rh = rx1 - rx0, ry1 - ry0
+        if rw < 8 or rh < 8:
+            continue
+        ov = s_origs[ka][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax] & s_origs[kb][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx]
+        if int(ov.sum()) < 32:
+            continue
+
+        ga = s_grays[ka][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax]
+        gb = s_grays[kb][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx]
+        yy_r, xx_r = np.mgrid[0:rh, 0:rw].astype(np.float32)
+        if ka in s_fx:
+            fxa = s_fx[ka][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax]
+            fya = s_fy[ka][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax]
+            ga_w = cv2.remap(ga, xx_r + fxa, yy_r + fya, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        else:
+            fxa = fya = np.zeros((rh, rw), np.float32)
+            ga_w = ga
+        if kb in s_fx:
+            fxb = s_fx[kb][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx]
+            fyb = s_fy[kb][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx]
+            gb_w = cv2.remap(gb, xx_r + fxb, yy_r + fyb, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        else:
+            fxb = fyb = np.zeros((rh, rw), np.float32)
+            gb_w = gb
+
+        s_mask = np.zeros((rh, rw), np.uint8)
+        ly, lx = ys - ry0, xs - rx0
+        in_r = (ly >= 0) & (ly < rh) & (lx >= 0) & (lx < rw)
+        s_mask[ly[in_r], lx[in_r]] = 1
+        d_s = cv2.distanceTransform((s_mask == 0).astype(np.uint8), cv2.DIST_L2, 3)
+        near_s = (d_s <= strip_rad) & ov
+
+        e_bef = cv2.GaussianBlur(np.abs(ga - gb), (5, 5), 1.0)
+        e_aft = cv2.GaussianBlur(np.abs(ga_w - gb_w), (5, 5), 1.0)
+        rel_mag = np.hypot(fxa - fxb, fya - fyb)
+
+        worse = near_s & (rel_mag >= 0.40) & (e_aft > e_bef + 2.5)
+        if not worse.any():
+            continue
+        improved = near_s & (rel_mag >= 0.40) & (e_aft < e_bef - 2.5)
+        bad_f = cv2.GaussianBlur(worse.astype(np.float32), (0, 0), damp_sigma)
+        good_f = cv2.GaussianBlur(improved.astype(np.float32), (0, 0), damp_sigma)
+        ratio = bad_f / np.maximum(bad_f + good_f, 1e-4)
+        strength = np.clip(bad_f / 0.025, 0.0, 1.0) * np.clip((ratio - 0.30) / 0.35, 0.0, 1.0)
+        keep_roi = 1.0 - strength
+        if ka in keep_maps:
+            keep_maps[ka][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax] = np.minimum(
+                keep_maps[ka][ry0 - ay:ry1 - ay, rx0 - ax:rx1 - ax], keep_roi)
+        if kb in keep_maps:
+            keep_maps[kb][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx] = np.minimum(
+                keep_maps[kb][ry0 - by:ry1 - by, rx0 - bx:rx1 - bx], keep_roi)
+
+    out: dict[int, SeamWarp] = {}
+    for pt in patches:
+        pid = pt.image_id
+        sw_p = warps.get(pid)
+        if sw_p is None:
+            continue
+        k = id_to_k[pid]
+        km = keep_maps.get(k)
+        if km is not None and float(km.min()) < 0.99:
+            km_up = cv2.resize(km, (sw_p.dx.shape[1], sw_p.dx.shape[0]), interpolation=cv2.INTER_LINEAR)
+            dx_n = (sw_p.dx * km_up).astype(np.float32)
+            dy_n = (sw_p.dy * km_up).astype(np.float32)
+            dx_n, dy_n = _enforce_smooth_warp(dx_n, dy_n)
+            if float(np.hypot(dx_n, dy_n).max()) >= 0.25:
+                out[pid] = SeamWarp(dx=dx_n, dy=dy_n, corner=sw_p.corner, ref_size=sw_p.ref_size)
+        else:
+            out[pid] = sw_p
+    return out
+
+
 def compute_seam_warps(patches: list[Patch], orig_masks: list[np.ndarray],
                        canvas: tuple[int, int, int, int],
                        wrap_width: int = 0, work_max_dim: int = 720,
@@ -1270,7 +1412,7 @@ def compute_seam_warps(patches: list[Patch], orig_masks: list[np.ndarray],
             corner=p.corner,
             ref_size=(pw, ph),
         )
-    return warps
+    return _gate_nonregressing_warps(warps, patches, orig_masks, canvas, work_max_dim)
 
 
 def apply_seam_warp(img: np.ndarray, orig_mask: np.ndarray,
