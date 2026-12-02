@@ -1072,7 +1072,8 @@ def compute_seam_warps(patches: list[Patch], orig_masks: list[np.ndarray],
         return {}
     pair_items = sorted(pairs_coords.items())
 
-    cell = max(8, round(min(sw, sh) / (42.0 if work_max_dim >= 900 else 28.0)))
+    high_res = work_max_dim >= 900
+    cell = max(8, round(min(sw, sh) / (42.0 if high_res else 28.0)))
     mesh_dims: list[tuple[int, int, int]] = []
     total_v = 0
     for k in range(n_p):
@@ -1099,6 +1100,7 @@ def compute_seam_warps(patches: list[Patch], orig_masks: list[np.ndarray],
     ]
 
     lam_smooth = 1.6
+    lam_bend_plaza = 6.0 if high_res else 0.0
     lam_reg = 0.06
     lam_polar = 14.0
     lam_edge = 4.0
@@ -1106,6 +1108,14 @@ def compute_seam_warps(patches: list[Patch], orig_masks: list[np.ndarray],
     h_cols: list[np.ndarray] = []
     h_vals: list[np.ndarray] = []
     diag_base = np.full(total_v, lam_reg, np.float64)
+
+    def _add_stencil(idx_list: list[np.ndarray], coef_list: list[float], w_arr: np.ndarray) -> None:
+        m = len(idx_list)
+        idx_m = np.stack(idx_list, axis=1)
+        c_m = np.array(coef_list, dtype=np.float64)[None, :]
+        h_rows.append(np.repeat(idx_m, m, axis=1).ravel())
+        h_cols.append(np.tile(idx_m, (1, m)).ravel())
+        h_vals.append((w_arr[:, None, None] * (c_m[:, :, None] * c_m[:, None, :])).ravel())
 
     for k in range(n_p):
         dx, dy, nw, nh = s_boxes[k]
@@ -1134,6 +1144,33 @@ def compute_seam_warps(patches: list[Patch], orig_masks: list[np.ndarray],
         vxi = np.clip(np.round(vxx).astype(np.int32), 0, nw - 1)
         vyi = np.clip(np.round(vyy).astype(np.int32), 0, nh - 1)
         vid = (off + np.arange(gy * gx)).ravel()
+
+        # 근경 광장(lat <= -8°)에만 2차 박판 굽힘 평활화를 적용해 타일 꺾임을 펴고, 지평선·건물은 0으로 격리한다.
+        if lam_bend_plaza > 0.0:
+            if lat_deg_row is not None:
+                cy_g = np.clip(np.round(dy + vy).astype(np.int32), 0, sh - 1)
+                bend_row = lam_bend_plaza * np.clip((-lat_deg_row[cy_g] - 8.0) / 8.0, 0.0, 1.0).astype(np.float64)
+            else:
+                bend_row = np.full(gy, lam_bend_plaza * 0.5, np.float64)
+            if gx >= 3:
+                w_xx = np.broadcast_to(bend_row[:, None], (gy, gx - 2)).ravel()
+                nz = w_xx > 1e-4
+                if nz.any():
+                    c0 = (off + np.arange(gy)[:, None] * gx + np.arange(gx - 2)[None, :]).ravel()[nz]
+                    _add_stencil([c0, c0 + 1, c0 + 2], [1.0, -2.0, 1.0], w_xx[nz])
+            if gy >= 3:
+                w_yy = np.broadcast_to(bend_row[1:-1, None], (gy - 2, gx)).ravel()
+                nz = w_yy > 1e-4
+                if nz.any():
+                    c0 = (off + np.arange(gy - 2)[:, None] * gx + np.arange(gx)[None, :]).ravel()[nz]
+                    _add_stencil([c0, c0 + gx, c0 + 2 * gx], [1.0, -2.0, 1.0], w_yy[nz])
+            if gx >= 2 and gy >= 2:
+                br_mid = 0.5 * (bend_row[:-1] + bend_row[1:])
+                w_xy = np.broadcast_to((2.0 * br_mid)[:, None], (gy - 1, gx - 1)).ravel()
+                nz = w_xy > 1e-4
+                if nz.any():
+                    c0 = (off + np.arange(gy - 1)[:, None] * gx + np.arange(gx - 1)[None, :]).ravel()[nz]
+                    _add_stencil([c0, c0 + 1, c0 + gx, c0 + gx + 1], [1.0, -1.0, -1.0, 1.0], w_xy[nz])
 
         if polar_row is not None:
             cy_v = np.clip(np.round(dy + vyy).astype(np.int32), 0, sh - 1).ravel()
@@ -1174,7 +1211,6 @@ def compute_seam_warps(patches: list[Patch], orig_masks: list[np.ndarray],
     cum_fy = [np.zeros((s_boxes[k][3], s_boxes[k][2]), np.float32) for k in range(n_p)]
     H_pin_rel = None
 
-    high_res = work_max_dim >= 900
     sift_n = 900 if high_res else 600
     max_data_pts = 1500 if high_res else 700
     max_pin_pts = 1500 if high_res else 700
@@ -1182,7 +1218,9 @@ def compute_seam_warps(patches: list[Patch], orig_masks: list[np.ndarray],
     dis_preset = (cv2.DISOPTICAL_FLOW_PRESET_MEDIUM
                   if high_res else cv2.DISOPTICAL_FLOW_PRESET_FAST)
     cpu_workers = max(1, (os.cpu_count() or 4) - 1)
-    sky_kern = np.ones((35, 35), np.uint8)
+    sky_kern_lo = np.ones((35, 35), np.uint8)
+    sky_kern_hi = np.ones((19, 19), np.uint8)
+    bldg_kern = np.ones((13, 13), np.uint8)
 
     pass0_bgrs: list[np.ndarray] | None = None
     pass0_norms: list[np.ndarray] | None = None
@@ -1290,9 +1328,18 @@ def compute_seam_warps(patches: list[Patch], orig_masks: list[np.ndarray],
                 (ib[..., 0] > ib[..., 2] + 15.0) & (ib[..., 0] > 130.0))
             if lat_deg_row is not None:
                 lat_roi = lat_deg_row[np.clip(np.arange(ry0, ry1), 0, sh - 1)][:, None]
-                if float(lat_roi.max()) > 4.0 and bool(sky_blue.any()):
-                    sky_near = cv2.dilate(sky_blue.astype(np.uint8), sky_kern) > 0
-                    is_cloud_or_sky = (lat_roi > 4.0) & (sky_blue | (sky_near & (np.minimum(lum_a, lum_b) > 160.0)))
+                lat_max = float(lat_roi.max())
+                if lat_max > 4.0 and bool(sky_blue.any()):
+                    bright = np.minimum(lum_a, lum_b) > 160.0
+                    is_cloud_or_sky = np.zeros_like(sky_blue)
+                    # 상층 건물(lat > 18°)의 외벽·옥상은 엣지 가드로 보호하고, 지평선(+4..+18°) 글레어는 보수적 잠금을 유지한다.
+                    if lat_max > 18.0:
+                        bldg_edge = cv2.dilate((tex_mag >= 7.5).astype(np.uint8), bldg_kern) > 0
+                        sky_near_hi = cv2.dilate(sky_blue.astype(np.uint8), sky_kern_hi) > 0
+                        is_cloud_or_sky |= (lat_roi > 18.0) & (~bldg_edge) & (sky_blue | (sky_near_hi & bright))
+                    if float(lat_roi.min()) <= 18.0:
+                        sky_near_lo = cv2.dilate(sky_blue.astype(np.uint8), sky_kern_lo) > 0
+                        is_cloud_or_sky |= (lat_roi > 4.0) & (lat_roi <= 18.0) & (sky_blue | (sky_near_lo & bright))
                 else:
                     is_cloud_or_sky = (lat_roi > 4.0) & sky_blue
             else:
