@@ -589,6 +589,36 @@ def _horizon_first_ba(
     if not np.isfinite(hh_med_A) or hh_med_A >= hh_med * 0.82:
         return None
 
+    if len(cps_hh) >= 20:
+        f_ref_A = resA.lenses[resA.images[anchor_h].lens_id].focal_px(*h_sizes[anchor_h])
+        probA = _Problem(h_cps, resA.images, resA.lenses, h_sizes, mode, anchor_h, f_ref_A)
+        xA = probA.pack()
+        lbA, ubA = probA.bounds()
+        finA = np.isfinite(lbA) | np.isfinite(ubA)
+        if finA.any():
+            xA[finA] = np.clip(xA[finA], lbA[finA] + 1e-9, ubA[finA] - 1e-9)
+        SA = probA.sparsity(len(probA.residuals(xA)), len(xA))
+        rA2 = least_squares(
+            probA.residuals, xA,
+            bounds=(lbA, ubA),
+            jac_sparsity=SA,
+            method="trf",
+            loss="cauchy",
+            f_scale=1.5,
+            x_scale="jac",
+            max_nfev=min(30, max_iter) * (len(xA) + 1),
+            ftol=1e-5, xtol=1e-5, gtol=1e-5,
+        )
+        probA.unpack(rA2.x)
+        eA2 = point_errors(probA)
+        if eA2.size >= len(cps_hh) and np.all(np.isfinite(eA2)):
+            medA2 = float(np.median(eA2[:len(cps_hh)]))
+            if medA2 <= hh_med_A * 1.02:
+                resA.images = probA.images
+                resA.lenses = probA.lenses
+                resA.iterations += int(rA2.nfev)
+                hh_med_A = medA2
+
     h_straight = straighten(resA.images)
 
     # 2단계: 지평선 기준 강체 회전 차이를 나머지 행에도 반영한 뒤 렌즈를 고정하고 부착한다.

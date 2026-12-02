@@ -461,7 +461,7 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
             g_eq_spec = ((guide_lay.full_h / 2.0, guide_lay.full_w / np.radians(guide_lay.hfov))
                          if (guide_lay.projection == "equirect" and guide_lay.full_w > 0 and guide_lay.hfov > 0)
                          else None)
-            g_seam_scale = float(np.clip(960.0 / max(guide_canvas[2], guide_canvas[3], 1), 0.25, 0.55))
+            g_seam_scale = float(np.clip(1200.0 / max(guide_canvas[2], guide_canvas[3], 1), 0.30, 0.65))
             distance_partition(gpatches, guide_canvas,
                                wrap_width=g_wrap_w, corridor=0.30,
                                equirect_lat_spec=g_eq_spec)

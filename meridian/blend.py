@@ -1545,7 +1545,7 @@ def _ghost_safe_ext_masks(usable_pairs: list[tuple[Patch, np.ndarray | None]],
     """이음선 바깥 원본 영역(om & ~p.mask) 중 다른 사진과 구조적으로 어긋난 고스트 구간은
     제외해 멀티밴드 중·고주파 번짐을 막고, 실제로 잘 맞은 인접 객체만 외삽에 보존한다."""
     x0, y0, cw, ch = canvas
-    scale = min(1.0, 384.0 / max(1, max(cw, ch)))
+    scale = min(1.0, 768.0 / max(1, max(cw, ch)))
     sw, sh = max(4, round(cw * scale)), max(4, round(ch * scale))
     comp_s = np.zeros((sh, sw, 3), np.uint8)
     cov_s = np.zeros((sh, sw), bool)
@@ -1597,11 +1597,11 @@ def _ghost_safe_ext_masks(usable_pairs: list[tuple[Patch, np.ndarray | None]],
         comp_sub = comp_s[dy0:dy0 + rh, dx0:dx0 + rw].astype(np.float32)
         diff_sub = im_sub - comp_sub
         ov_f = ov_sub.astype(np.float32)
-        w_lf = np.maximum(cv2.GaussianBlur(ov_f, (0, 0), 12.0), 1e-4)[..., None]
-        lf_diff = cv2.GaussianBlur(diff_sub * ov_f[..., None], (0, 0), 12.0) / w_lf
+        w_lf = np.maximum(cv2.GaussianBlur(ov_f, (0, 0), 20.0), 1e-4)[..., None]
+        lf_diff = cv2.GaussianBlur(diff_sub * ov_f[..., None], (0, 0), 20.0) / w_lf
         struct_diff = np.abs(diff_sub - lf_diff).mean(axis=2)
         abs_diff = np.abs(diff_sub).mean(axis=2)
-        ghost_sub = outside_sub & ((struct_diff > 16.0) | (abs_diff > 36.0))
+        ghost_sub = outside_sub & ((struct_diff > 12.0) | (abs_diff > 32.0))
         if not ghost_sub.any():
             out_masks.append(om)
             continue
