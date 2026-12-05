@@ -588,7 +588,8 @@ public sealed partial class MainWindow : Window
         if (cancellable)
         {
             dlg.CloseButtonText = "취소";
-            dlg.CloseButtonClick += (_, args) =>
+            // 매개변수가 `_` 하나뿐이면 C# 은 버림이 아니라 변수로 본다. 안에서 `_ = Task` 를 쓰므로 이름을 준다
+            dlg.CloseButtonClick += (sender, args) =>
             {
                 args.Cancel = true;
                 cancelRequested = true;
