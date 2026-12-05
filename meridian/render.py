@@ -33,7 +33,7 @@ from .blend import (Patch, SeamWarp, _assign_clean_owners, apply_field,
                     dilate_feather_overlap, distance_partition, find_seams,
                     gains_to_ev, match_low_frequency,
                     refine_seams_around_warped, solve_gains)
-from .camera import ImageParams, Lens
+from .camera import ImageParams, Lens, Rig
 from .images import build_proxy, imwrite, read_image
 from . import photometric, sysmem
 from .project import Project, RenderSettings
@@ -46,6 +46,11 @@ INTERP = {"nearest": cv2.INTER_NEAREST, "linear": cv2.INTER_LINEAR,
 
 TILE = 1536               # 타일 한 변
 TILE_MARGIN = 192         # 멀티밴드가 번지는 폭보다 넉넉히
+SEAM_REFINE_RADIUS = 48   # 원본 해상도 이음선 재탐색 띠의 반폭 (글자 사이 틈까지 닿게)
+TILE_SEAM_REFINE = True   # 타일마다 이음선을 다시 찾기 (가는 구조가 어긋난 곳만)
+SEAM_REFINE_MAX_LAT = 60.0  # 이음선 재탐색은 수평선에서 위아래 이 각도 안에서만 (도)
+GUIDE_DIM = 1800          # 최종 출력의 가이드(이음선·노출을 구하는 축소본) 긴 변
+GUIDE_SEAM_DIM = 1200     # 그 가이드에서 이음선을 찾는 작업 해상도 긴 변
 RENDER_CACHE_BUDGET_MB = 5000     # 원본 디코딩 결과를 붙들어 둘 상한
 
 
@@ -103,8 +108,13 @@ class RenderReport:
     tiles: int = 0
 
 
-def ensure_fov(project: Project, center: tuple[float, ...] | None = None) -> tuple[float, float]:
-    """화각이 아직 없으면 지금 방향에서 사진이 다 들어가게 맞춰 저장한다."""
+def ensure_fov(project: Project, center: tuple[float, ...] | None = None,
+               store: bool = True) -> tuple[float, float]:
+    """화각이 아직 없으면 지금 방향에서 사진이 다 들어가게 맞춰 저장한다.
+
+    store=False 면 같은 값을 구하되 설정에는 쓰지 않는다. 지문을 계산하는 쪽(live.master_key)이
+    잠금 없이 다른 스레드에서 불러도 프로젝트 설정을 건드리지 않게 하려는 것이다.
+    """
     s = project.settings
     if s.hfov > 0 and s.vfov > 0:
         return s.hfov, s.vfov
@@ -112,14 +122,16 @@ def ensure_fov(project: Project, center: tuple[float, ...] | None = None) -> tup
     if center is None:
         center = (project.layout.center if project.layout
                   else auto_center(ap, project.lenses, project.sizes()))
-    s.hfov, s.vfov = fit_fov(ap, project.lenses, project.sizes(),
-                             s.projection, center)
-    return s.hfov, s.vfov
+    fov = fit_fov(ap, project.lenses, project.sizes(), s.projection, center)
+    if store:
+        s.hfov, s.vfov = fov
+    return fov
 
 
 def _layout_for(project: Project, max_dim: int | None = None,
                 center: tuple[float, ...] | None = None,
-                fov: tuple[float, float] | None = None) -> PanoLayout:
+                fov: tuple[float, float] | None = None,
+                store_fov: bool = True) -> PanoLayout:
     s = project.settings
     ap = project.aligned_params()
     if center is None and project.layout:
@@ -133,11 +145,97 @@ def _layout_for(project: Project, max_dim: int | None = None,
         max_dim=max_dim or (s.max_dim or None),
         scale_percent=s.scale_percent if max_dim is None else 100.0,
         out_width=s.out_width if max_dim is None else 0,
-        fov=fov or ensure_fov(project, center),
+        fov=fov or ensure_fov(project, center, store=store_fov),
     )
 
 
 # ---------------------------------------------------------------- 미리보기
+
+def _preview_bands(project: Project, lay: PanoLayout, out: PanoLayout | None = None) -> int:
+    """미리보기 멀티밴드 대역 수. 0 이면 blend 가 캔버스 크기에서 알아서 정한다.
+
+    멀티밴드가 섞는 폭은 2^대역 화소다. 대역 수를 캔버스 크기만 보고 정하면 같은 6대역이
+    미리보기(1700px)에서는 화면의 4% 인데 6000px 내보내기에서는 1% 라서, 경계가 미리보기에서만
+    넓게 번졌다. 최종 타일은 번짐이 TILE_MARGIN 을 넘지 못해 대역 수를 늘릴 수 없으므로,
+    미리보기를 출력 폭과의 비율만큼 줄여 화면 대비 섞이는 폭을 같게 맞춘다.
+    사용자가 대역 수를 정했으면 그 값을 그대로 쓴다.
+    """
+    if project.settings.num_bands > 0:
+        return project.settings.num_bands
+    out = out or _layout_for(project)
+    out_span = max(out.w, out.h)
+    tile_span = min(out_span, TILE + 2 * TILE_MARGIN)
+    bands_final = int(np.clip(np.log2(max(2, tile_span)) - 4, 1, 7))
+    bands_final = min(bands_final, int(np.log2(TILE_MARGIN / 3.0)))
+    # 섞이는 폭은 각도로 맞춘다. 캔버스 크기가 아니라 가운데의 화소 밀도(화소/라디안)로 비교해야
+    # 화각이 다른 원판(극 둘레만 그린 작은 원판 등)도 같은 각도만큼 섞인다.
+    ratio = _pixel_density(out) / max(_pixel_density(lay), 1e-6)
+    shrink = int(round(np.log2(max(1.0, ratio))))
+    return max(1, bands_final - shrink)
+
+
+def _mismatch_zone(patches: list[Patch], orig_masks: list[np.ndarray],
+                   canvas: tuple[int, int, int, int], thr: float = 12.0,
+                   edge_thr: float = 2.5) -> np.ndarray | None:
+    """두 사진이 겹친 곳 가운데 '가는 구조가 어긋난' 자리(캔버스 크기 bool). 없으면 None.
+
+    시차로 어긋난 글자·가는 선이 있는 곳이다. 두 사진 모두 거기에 뚜렷한 가장자리가 있는데
+    밝기가 서로 다른 곳만 고른다. 한쪽이 매끈하기만 한 곳(검은 천저, 맑은 하늘)은 비용이 거의
+    같아 이음선이 아무 데로나 가고 타일마다 다르게 고르므로 여기서 뺀다.
+    """
+    x0, y0, cw, ch = canvas
+    grays, grads = [], []
+    for p in patches:
+        g = cv2.cvtColor(p.image, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+        grays.append(g)
+        grads.append(cv2.GaussianBlur(np.hypot(gx, gy) / 8.0, (0, 0), 10.0))
+    hit = np.zeros((ch, cw), np.float32)
+    for a in range(len(patches)):
+        for b in range(a + 1, len(patches)):
+            pa, pb = patches[a], patches[b]
+            ax, ay = pa.corner[0] - x0, pa.corner[1] - y0
+            bx, by = pb.corner[0] - x0, pb.corner[1] - y0
+            ix0, iy0 = max(ax, bx, 0), max(ay, by, 0)
+            ix1 = min(ax + pa.mask.shape[1], bx + pb.mask.shape[1], cw)
+            iy1 = min(ay + pa.mask.shape[0], by + pb.mask.shape[0], ch)
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            sa = (slice(iy0 - ay, iy1 - ay), slice(ix0 - ax, ix1 - ax))
+            sb = (slice(iy0 - by, iy1 - by), slice(ix0 - bx, ix1 - bx))
+            both = (orig_masks[a][sa] > 0) & (orig_masks[b][sb] > 0)
+            diff = cv2.GaussianBlur(np.abs(grays[a][sa] - grays[b][sb]), (0, 0), 3.0)
+            edge = np.minimum(grads[a][sa], grads[b][sb])
+            ok = both & (diff > thr) & (edge > edge_thr)
+            hit[iy0:iy1, ix0:ix1] = np.maximum(hit[iy0:iy1, ix0:ix1], ok.astype(np.float32))
+    zone = cv2.dilate(hit, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))) > 0
+    return zone if zone.any() else None
+
+
+def _low_latitude(lay: PanoLayout, rect: tuple[int, int, int, int], max_deg: float,
+                  cell: int = 16) -> np.ndarray:
+    """rect(캔버스 사각형) 안에서 수평선으로부터 max_deg 이내인 화소(bool). 성긴 격자로 재서 키운다."""
+    from .camera import pano_grid_to_rays
+    x0, y0, w, h = rect
+    ls = lay.scaled(1.0 / cell)
+    cw, chh = max(1, -(-w // cell)), max(1, -(-h // cell))
+    roi = (int(round((x0 - lay.x0) / cell)) + ls.x0, int(round((y0 - lay.y0) / cell)) + ls.y0, cw, chh)
+    rays, ok = pano_grid_to_rays(ls.projection, ls.full_w, ls.full_h, ls.hfov, ls.center, roi)
+    low = ok & (np.abs(rays[..., 1]) < np.sin(np.radians(max_deg)))
+    big = cv2.resize(low.astype(np.uint8), (cw * cell, chh * cell), interpolation=cv2.INTER_NEAREST) > 0
+    return big[:h, :w]
+
+
+def _pixel_density(lay: PanoLayout) -> float:
+    """캔버스 가운데에서 1라디안이 몇 화소인지."""
+    half = np.radians(np.clip(lay.hfov, 1.0, 358.0)) / 2.0
+    if lay.projection == "stereographic":
+        return lay.full_w / (4.0 * float(np.tan(half / 2.0)))
+    if lay.projection == "rectilinear":
+        return lay.full_w / (2.0 * float(np.tan(min(half, np.radians(89.0)))))
+    return lay.full_w / (2.0 * half)               # 정방형·원통·어안
+
 
 def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
                    layout: PanoLayout | None = None,
@@ -168,11 +266,12 @@ def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
         proxy, _ = build_proxy(src.path, cache_dir)
         vig, expo, flare = project.photometric_for(i)
         proxy = photometric.apply(proxy, vig, (src.width, src.height), expo, flare)
-        img, mask, corner = warp_image(
+        img, mask, corner, score, polar = warp_image(
             proxy, project.params[i], project.lenses[project.params[i].lens_id],
-            lay, src_size=(src.width, src.height), roi=canvas, interp=cv2.INTER_LINEAR)
+            lay, src_size=(src.width, src.height), roi=canvas, interp=cv2.INTER_LINEAR,
+            return_score=True, rig=project.rig, return_polar=True)
         if mask.size and mask.any():
-            return Patch(i, img, mask, corner)
+            return Patch(i, img, mask, corner, score, polar)
         return None
 
     from concurrent.futures import as_completed
@@ -225,17 +324,25 @@ def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
             eq_spec = ((lay.full_h / 2.0, lay.full_w / np.radians(lay.hfov))
                        if (lay.projection == "equirect" and lay.full_w > 0 and lay.hfov > 0)
                        else None)
-            seam_scale = float(np.clip(700.0 / max(canvas[2], canvas[3], 1), 0.25, 0.50))
+            # 이음선 작업 해상도는 최종 출력의 가이드(render_final)와 같은 식으로 정한다.
+            # 둘이 다른 해상도에서 이음선을 찾으면 같은 설정인데도 이음선 자리가 달라진다.
+            seam_scale = float(np.clip(float(GUIDE_SEAM_DIM) / max(canvas[2], canvas[3], 1), 0.30, 0.65))
             distance_partition(patches, canvas, wrap_width=wrap_w, corridor=0.30,
                                equirect_lat_spec=eq_spec)
             find_seams(patches, project.settings.seam, work_scale=seam_scale,
                        canvas=canvas, wrap_width=wrap_w, orig_masks=orig_masks)
-            seam_warps = compute_seam_warps(patches, orig_masks, canvas,
-                                            wrap_width=wrap_w,
-                                            work_max_dim=700,
-                                            equirect_lat_spec=eq_spec,
-                                            two_pass=True)
+            seam_warps = {}
+            if project.settings.seam_warp:
+                seam_warps = compute_seam_warps(patches, orig_masks, canvas,
+                                                wrap_width=wrap_w,
+                                                work_max_dim=1000,
+                                                equirect_lat_spec=eq_spec,
+                                                two_pass=True)
             if seam_warps:
+                # 최종 출력은 타일에서 변위를 TILE_MARGIN*0.78 출력 화소로 자른다. 미리보기도
+                # 같은 비율로 잘라야 같은 결과가 나온다.
+                out_w = max(1, _layout_for(project).w)
+                max_disp = TILE_MARGIN * 0.78 * lay.w / out_w
                 max_sw_disp = 0.0
                 for p, om in zip(patches, orig_masks):
                     sw = seam_warps.get(p.image_id)
@@ -243,8 +350,9 @@ def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
                         max_sw_disp = max(max_sw_disp, float(np.hypot(sw.dx, sw.dy).max()))
                         p.image = apply_seam_warp(p.image, om, p.corner, sw,
                                                   coord_scale=1.0,
-                                                  interp=cv2.INTER_LINEAR)
-                if max_sw_disp >= 4.0:
+                                                  interp=cv2.INTER_LINEAR,
+                                                  max_disp_px=max_disp)
+                if max_sw_disp >= 2.5:
                     refine_seams_around_warped(patches, orig_masks,
                                                project.settings.seam,
                                                work_scale=seam_scale, canvas=canvas,
@@ -260,7 +368,7 @@ def render_preview(project: Project, cache_dir: Path, max_dim: int = 1400,
         progress("blend", 0.9, "합성 중…")
     out, out_mask = blend(patches, canvas,
                           mode=project.settings.blender,
-                          num_bands=project.settings.num_bands,
+                          num_bands=_preview_bands(project, lay),
                           orig_masks=blend_orig_masks)
 
     if outlines:
@@ -417,7 +525,7 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
 
     # 1) 프록시에서 전역 게인과 이음선 마스크를 먼저 구한다
     tick("plan", 0.02, "노출과 이음선 계산 중…")
-    guide_scale = min(1.0, 1800.0 / max(lay.w, lay.h))
+    guide_scale = min(1.0, float(GUIDE_DIM) / max(lay.w, lay.h))
     guide_lay = lay.scaled(guide_scale)
     guide_pad = guide_lay.wrap_pad()
     guide_canvas = (guide_lay.x0 - guide_pad, guide_lay.y0,
@@ -429,10 +537,11 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
         proxy, _ = build_proxy(src.path, cache_dir)
         vig, expo, flare = project.photometric_for(i)
         proxy = photometric.apply(proxy, vig, (src.width, src.height), expo, flare)
-        img, mask, corner = warp_image(
+        img, mask, corner, score, polar = warp_image(
             proxy, project.params[i], project.lenses[project.params[i].lens_id],
-            guide_lay, src_size=(src.width, src.height), roi=guide_canvas, interp=cv2.INTER_LINEAR)
-        return Patch(i, img, mask, corner) if (mask.size and mask.any()) else None
+            guide_lay, src_size=(src.width, src.height), roi=guide_canvas, interp=cv2.INTER_LINEAR,
+            return_score=True, rig=project.rig, return_polar=True)
+        return Patch(i, img, mask, corner, score, polar) if (mask.size and mask.any()) else None
 
     with ThreadPoolExecutor(max_workers=_decode_workers()) as ex:
         gpatches = [p for p in ex.map(guide_patch, ids) if p is not None]
@@ -454,6 +563,7 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
                                      wrap_width=guide_lay.full_w if guide_pad else 0) or {}
 
     seam_warps: dict[int, SeamWarp] = {}
+    guide_protect: np.ndarray | None = None     # 한 사진이 통째로 가진 어두운 물체 자리 (가이드 캔버스)
     if s.seam != "none" and len(gpatches) > 1:
         g_orig_masks = [p.mask.copy() for p in gpatches]
         g_wrap_w = guide_lay.full_w if guide_pad else 0
@@ -461,18 +571,19 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
             g_eq_spec = ((guide_lay.full_h / 2.0, guide_lay.full_w / np.radians(guide_lay.hfov))
                          if (guide_lay.projection == "equirect" and guide_lay.full_w > 0 and guide_lay.hfov > 0)
                          else None)
-            g_seam_scale = float(np.clip(1200.0 / max(guide_canvas[2], guide_canvas[3], 1), 0.30, 0.65))
-            distance_partition(gpatches, guide_canvas,
-                               wrap_width=g_wrap_w, corridor=0.30,
-                               equirect_lat_spec=g_eq_spec)
+            g_seam_scale = float(np.clip(float(GUIDE_SEAM_DIM) / max(guide_canvas[2], guide_canvas[3], 1), 0.30, 0.65))
+            guide_protect = distance_partition(gpatches, guide_canvas,
+                                               wrap_width=g_wrap_w, corridor=0.30,
+                                               equirect_lat_spec=g_eq_spec)
             find_seams(gpatches, s.seam, work_scale=g_seam_scale,
                        canvas=guide_canvas, wrap_width=g_wrap_w,
                        orig_masks=g_orig_masks)
-            seam_warps = compute_seam_warps(gpatches, g_orig_masks,
-                                            guide_canvas, wrap_width=g_wrap_w,
-                                            work_max_dim=1000,
-                                            equirect_lat_spec=g_eq_spec,
-                                            two_pass=True)
+            if s.seam_warp:
+                seam_warps = compute_seam_warps(gpatches, g_orig_masks,
+                                                guide_canvas, wrap_width=g_wrap_w,
+                                                work_max_dim=1000,
+                                                equirect_lat_spec=g_eq_spec,
+                                                two_pass=True)
             if seam_warps:
                 max_sw_disp = 0.0
                 for p, om in zip(gpatches, g_orig_masks):
@@ -507,7 +618,7 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
     for i in ids:
         src = project.images[i]
         g = _coverage_grid(project.params[i], project.lenses[project.params[i].lens_id],
-                           lay, (src.width, src.height), cell)
+                           lay, (src.width, src.height), cell, project.rig)
         if g is None:
             continue
         grids[i] = g
@@ -605,7 +716,8 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
             img, orig_mask, corner = warp_image(
                 full_image(i), project.params[i],
                 project.lenses[project.params[i].lens_id],
-                lay, src_size=(src.width, src.height), roi=sub, interp=interp)
+                lay, src_size=(src.width, src.height), roi=sub, interp=interp,
+                rig=project.rig)
             if not (orig_mask.size and orig_mask.any()):
                 continue
             gscore = None
@@ -643,6 +755,25 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
                 return
             patches = [p for p, _ in kept]
             orig_masks = [om for _, om in kept]
+            if TILE_SEAM_REFINE and len(patches) > 1 and s.seam in ("dp_color_grad", "graphcut"):
+                # 가이드 이음선은 1800px 에서 찾아 몇 배 키운 것이라 몇 화소씩 어긋난다. 글자처럼
+                # 가는 것은 그 어긋남에 반으로 잘려 나갔다. 이음선 주변 좁은 띠만 열어 원본
+                # 해상도로 다시 찾으면 글자 사이나 무늬 없는 곳으로 비켜 간다.
+                # 다만 두 사진이 거의 같은 곳(검은 천저, 맑은 하늘)에서는 비용이 다 같아 이음선이
+                # 아무 데로나 가고 타일마다 다르게 고르므로, 두 사진이 실제로 어긋난 곳만 연다.
+                zone = _mismatch_zone(patches, orig_masks, (ex0, ey0, ew, eh))
+                if zone is not None:
+                    # 극(천정·천저) 둘레는 모든 사진의 가장자리가 모이고 내용이 거의 같아서
+                    # 다시 찾은 이음선이 타일마다 다르다. 가이드 소유자를 그대로 둔다.
+                    zone &= _low_latitude(lay, (ex0, ey0, ew, eh), SEAM_REFINE_MAX_LAT)
+                if zone is not None and guide_protect is not None:
+                    # 가이드가 한 사진에 통째로 맡긴 어두운 물체(레일 등)는 다시 열지 않는다. 열면 원본
+                    # 해상도에서 이음선이 물체를 가로질러 미리보기와 다른 결과가 된다.
+                    zone &= ~_tile_view(guide_protect, guide_canvas, guide_scale, (ex0, ey0, ew, eh))
+                if zone is not None and zone.any():
+                    refine_seams_around_warped(patches, orig_masks, s.seam, work_scale=1.0,
+                                               canvas=(ex0, ey0, ew, eh),
+                                               radius=SEAM_REFINE_RADIUS, zone=zone)
             if s.blender == "feather" and len(patches) > 1:
                 dilate_feather_overlap(patches, orig_masks, radius=10)
         tile_img, tile_mask = blend(patches, (ex0, ey0, ew, eh),
@@ -707,7 +838,8 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
 
 
 def _coverage_grid(params: ImageParams, lens: Lens, lay: PanoLayout,
-                   src_size: tuple[int, int], cell: int) -> np.ndarray | None:
+                   src_size: tuple[int, int], cell: int,
+                   rig: "Rig | None" = None) -> np.ndarray | None:
     """이 사진이 캔버스의 어느 칸을 덮는지 성긴 격자로 잰다.
 
     예전에는 사진이 차지하는 범위를 테두리 표본의 '사각형' 하나로 잡았다. 그런데
@@ -716,8 +848,8 @@ def _coverage_grid(params: ImageParams, lens: Lens, lay: PanoLayout,
     빠뜨려, 내보내기에만 검은 구멍이 남았다 (미리보기는 캔버스를 통째로 그려서
     멀쩡했다). 모양을 그대로 재면 이런 어긋남이 없다.
     """
-    from .camera import (lens_inverse_lut, pano_grid_to_rays, rays_to_pixels,
-                         rotation_matrix)
+    from .camera import (lens_inverse_lut, pano_grid_to_rays, parallax_rays,
+                         rays_to_pixels, rotation_matrix)
     cw = max(1, -(-lay.w // cell))
     ch = max(1, -(-lay.h // cell))
     ls = lay.scaled(1.0 / cell)
@@ -726,6 +858,8 @@ def _coverage_grid(params: ImageParams, lens: Lens, lay: PanoLayout,
                                  ls.center, roi)
     ow, oh = src_size
     R = rotation_matrix(params.yaw, params.pitch, params.roll)
+    if rig is not None and rig.active():
+        rays = parallax_rays(rays, R, rig)      # 바닥은 시차만큼 덮는 자리가 달라진다
     px, valid = rays_to_pixels(rays, lens, ow, oh, R,
                                lens_inverse_lut(lens.a, lens.b, lens.c))
     inside = (ok & valid & (px[..., 0] >= 0) & (px[..., 1] >= 0)
@@ -837,6 +971,18 @@ def _upsample_guide_mask(shape: tuple[int, int], corner: tuple[int, int],
                   [0.0, 1.0 / guide_scale, -gy / guide_scale]], np.float32)
     return cv2.warpAffine(gmask, M, (w, h), flags=cv2.INTER_LINEAR,
                           borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+
+
+def _tile_view(guide_map: np.ndarray, guide_canvas: tuple[int, int, int, int], guide_scale: float,
+               rect: tuple[int, int, int, int]) -> np.ndarray:
+    """가이드 캔버스 크기의 bool 지도를 타일 사각형(출력 해상도) 크기로 펼친다. 가이드 밖은 False."""
+    x0, y0, w, h = rect
+    M = np.array([[guide_scale, 0.0, x0 * guide_scale - guide_canvas[0]],
+                  [0.0, guide_scale, y0 * guide_scale - guide_canvas[1]]], np.float32)
+    out = cv2.warpAffine(guide_map.astype(np.uint8), M, (w, h),
+                         flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP,
+                         borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    return out > 0
 
 
 def _apply_guide_mask(mask: np.ndarray, corner: tuple[int, int],

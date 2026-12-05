@@ -16,8 +16,9 @@ from dataclasses import dataclass, asdict
 import cv2
 import numpy as np
 
-from .camera import (ImageParams, Lens, lens_inverse_lut, pano_grid_to_rays,
-                     pixels_to_rays, rays_to_pano, rays_to_pixels, rotation_matrix)
+from .camera import (ImageParams, Lens, Rig, lens_inverse_lut, pano_grid_to_rays,
+                     parallax_rays, pixels_to_rays, rays_to_pano, rays_to_pixels,
+                     rotation_matrix)
 
 
 @dataclass
@@ -410,17 +411,33 @@ def _full_height(projection: str, full_w: int, hfov: float, f: float) -> int:
 # ---------------------------------------------------------------- 워핑
 
 WARP_BAND_PIXELS = 262144    # 워핑할 때 광선을 한 번에 계산할 화소 수 (띠 하나)
+POLAR_LAT_DEG = 45.0         # 광선의 |위도|가 이 값 이상이면 극지방(천정·천저 둘레)으로 본다
 
 
 def warp_image(img: np.ndarray, params: ImageParams, lens: Lens,
                layout: PanoLayout, src_size: tuple[int, int] | None = None,
                roi: tuple[int, int, int, int] | None = None,
                interp: int = cv2.INTER_LINEAR,
-               ) -> tuple[np.ndarray, np.ndarray, tuple[int, int]]:
+               return_score: bool = False,
+               rig: Rig | None = None,
+               return_polar: bool = False,
+               ):
     """이미지 한 장을 파노라마 좌표계로 옮긴다.
 
     src_size 는 렌즈 파라미터가 기준으로 삼는 원본 크기다. img 가 프록시면
     좌표를 그에 맞춰 축소해 준다. 반환은 (워핑 결과, 마스크, (좌, 상)).
+
+    return_score 를 켜면 네 번째로 '사진 안쪽 깊이' 점수(uint16, 가운데 65535, 테두리 0)를
+    함께 돌려준다. 이음선 소유자를 정할 때 캔버스 화소 거리를 쓰면 투영마다 늘어나는 정도가
+    달라서 같은 사진이 미리보기와 최종에서 다른 자리를 차지했다. 원본 사진 좌표에서 잰 점수는
+    어느 투영·어느 해상도로 그려도 같다.
+
+    rig 가 있으면 사진마다 노달점이 회전축에서 어긋난 만큼의 시차를 지면 모델로 보정해, 가까운
+    바닥이 이웃 사진과 같은 자리에 놓이게 한다. 없으면 순수 회전이다.
+
+    return_polar 를 켜면 맨 끝에 '극지방 표시'(uint8, 마스크와 같은 크기, 극지방이면 255)를 덧붙인다.
+    월드 광선의 |위도|가 POLAR_LAT_DEG 이상인 화소다. 캔버스 좌표가 아니라 광선으로 재므로 정방형·
+    입체투영·극 원판 어느 투영에서도 같은 장소가 극지방이 된다(시차 보정 전 광선 기준).
     """
     sh, sw = img.shape[:2]
     ow, oh = src_size if src_size else (sw, sh)
@@ -436,11 +453,17 @@ def warp_image(img: np.ndarray, params: ImageParams, lens: Lens,
     mx = np.empty((rh, rw), np.float32)
     my = np.empty((rh, rw), np.float32)
     inside = np.empty((rh, rw), bool)
+    polar_all = np.empty((rh, rw), bool) if return_polar else None
+    sin_polar = float(np.sin(np.radians(POLAR_LAT_DEG)))
     band = max(1, WARP_BAND_PIXELS // max(1, rw))
     for y in range(0, rh, band):
         bh = min(band, rh - y)
         rays, ok = pano_grid_to_rays(layout.projection, layout.full_w, layout.full_h,
                                      layout.hfov, layout.center, (rx0, ry0 + y, rw, bh))
+        if polar_all is not None:
+            polar_all[y:y + bh] = np.abs(rays[..., 1]) >= sin_polar
+        if rig is not None and rig.active():
+            rays = parallax_rays(rays, R, rig)
         px, valid = rays_to_pixels(rays, lens, ow, oh, R, lut)
         bx = (px[..., 0] * sx).astype(np.float32)
         by = (px[..., 1] * sy).astype(np.float32)
@@ -449,7 +472,12 @@ def warp_image(img: np.ndarray, params: ImageParams, lens: Lens,
                             & (bx <= sw - 0.5) & (by <= sh - 0.5))
         del rays, ok, px, valid, bx, by
     if not inside.any():
-        return (np.zeros((0, 0, 3), img.dtype), np.zeros((0, 0), np.uint8), (rx0, ry0))
+        empty = (np.zeros((0, 0, 3), img.dtype), np.zeros((0, 0), np.uint8), (rx0, ry0))
+        if return_score:
+            empty += (np.zeros((0, 0), np.uint16),)
+        if return_polar:
+            empty += (np.zeros((0, 0), np.uint8),)
+        return empty
 
     # 실제로 덮이는 부분만 잘라 메모리를 아낀다
     ys, xs = np.where(inside)
@@ -465,7 +493,17 @@ def warp_image(img: np.ndarray, params: ImageParams, lens: Lens,
     out = cv2.remap(img, mx_c, my_c, interp, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
 
     out[mask == 0] = 0
-    return out, mask, (rx0 + tx0, ry0 + ty0)
+    result = (out, mask, (rx0 + tx0, ry0 + ty0))
+    if return_score:
+        # 실제 픽셀 배열 좌표(mx_c, my_c)에서 가장 가까운 테두리까지의 거리를 반변 길이로 나눈다
+        score = np.minimum(np.minimum(mx_c / (sw / 2.0), (sw - 1 - mx_c) / (sw / 2.0)),
+                           np.minimum(my_c / (sh / 2.0), (sh - 1 - my_c) / (sh / 2.0)))
+        score = np.clip(score, 0.0, 1.0)
+        score[mask == 0] = 0.0
+        result += ((score * 65535.0).astype(np.uint16),)
+    if return_polar:
+        result += ((polar_all[ty0:ty1, tx0:tx1] & (mask > 0)).astype(np.uint8) * 255,)
+    return result
 
 
 def warped_bounds(params: ImageParams, lens: Lens, layout: PanoLayout,

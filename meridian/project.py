@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .camera import ImageParams, Lens
+from .camera import ImageParams, Lens, Rig
 from .photometric import Vignetting
 from .features import ControlPoint
 from .images import SourceImage, register
@@ -49,6 +49,10 @@ class RenderSettings:
     format: str = "jpg"               # jpg | tif | png
     quality: int = 94
     interpolation: str = "cubic"      # nearest | linear | cubic | lanczos
+    # 이음선 메쉬 워프(광류로 시차 어긋남을 메우는 변형). 기본은 끈다. 검증되지 않은 워프가
+    # 직선을 휘게 하거나 같은 내용을 두 번 그렸고, 미리보기와 내보내기가 서로 다른 해상도에서
+    # 따로 풀어 두 결과가 달라 보였다. 켜고 싶으면 설정으로 켠다.
+    seam_warp: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -60,6 +64,8 @@ class Project:
     images: dict[int, SourceImage] = field(default_factory=dict)
     params: dict[int, ImageParams] = field(default_factory=dict)
     lenses: dict[int, Lens] = field(default_factory=dict)
+    # 삼각대 회전축과 노달점의 어긋남 + 지면. 정렬이 풀어 두며, 렌더가 바닥 시차를 맞추는 데 쓴다.
+    rig: Rig = field(default_factory=Rig)
     control_points: list[ControlPoint] = field(default_factory=list)
     layout: PanoLayout | None = None
     settings: RenderSettings = field(default_factory=RenderSettings)
@@ -234,6 +240,7 @@ class Project:
             "images": {str(i): im.to_dict() for i, im in self.images.items()},
             "params": {str(i): asdict(p) for i, p in self.params.items()},
             "lenses": {str(i): asdict(l) for i, l in self.lenses.items()},
+            "rig": asdict(self.rig),
             "control_points": [c.to_dict() for c in self.control_points],
             "layout": self.layout.to_dict() if self.layout else None,
             "settings": self.settings.to_dict(),
@@ -271,6 +278,9 @@ class Project:
             p.params[int(k)] = ImageParams(**{a: b for a, b in v.items() if a in param_fields})
         for k, v in (d.get("lenses") or {}).items():
             p.lenses[int(k)] = Lens(**{a: b for a, b in v.items() if a in lens_fields})
+        rig_fields = {f.name for f in fields(Rig)}
+        if d.get("rig"):
+            p.rig = Rig(**{a: b for a, b in d["rig"].items() if a in rig_fields})
         p.control_points = [
             ControlPoint(**{a: b for a, b in c.items() if a in cp_fields})
             for c in (d.get("control_points") or [])

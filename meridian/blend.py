@@ -32,6 +32,13 @@ class Patch:
     image: np.ndarray                 # BGR uint8
     mask: np.ndarray                  # 0/255 uint8
     corner: tuple[int, int]           # 캔버스 기준 (x, y)
+    # 사진 안쪽 깊이 점수(uint16, mask 와 같은 크기). 원본 사진 좌표에서 잰 값이라 투영과
+    # 해상도에 상관없다. 있으면 distance_partition 이 캔버스 화소 거리 대신 쓴다.
+    score: np.ndarray | None = None
+    # 극지방 표시(uint8 0/255, mask 와 같은 크기). 워핑 때 월드 광선의 |위도|가 문턱 이상인 화소를 적어 둔다
+    # (warp.warp_image 의 return_polar). 투영과 해상도에 상관없이 같은 장소를 가리키므로, 어두운 물체의
+    # 통째 소유(_one_sided_dark_objects)를 천정·천저 둘레로 한정할 때 쓴다. 없으면 한정하지 않는다.
+    polar: np.ndarray | None = None
 
     @property
     def rect(self) -> tuple[int, int, int, int]:
@@ -69,27 +76,31 @@ def solve_gains(patches: list[Patch], per_channel: bool = True,
     # 속도를 위해 모든 패치를 동일한 비율로 축소해 겹침 좌표를 정확히 맞춘다
     max_patch_side = max((max(p.mask.shape[:2]) for p in patches), default=1)
     s = min(1.0, max_side / max(1, max_patch_side))
-    small: list[tuple[np.ndarray, np.ndarray, tuple[int, int], float]] = []
+    # (색, 마스크, 모서리, 배율, 극지방 표시 또는 None)
+    small: list[tuple[np.ndarray, np.ndarray, tuple[int, int], float, np.ndarray | None]] = []
     for p in patches:
         h, w = p.mask.shape[:2]
+        pol = p.polar
         if s < 1.0:
-            img = cv2.resize(p.image, (max(1, round(w * s)), max(1, round(h * s))),
-                             interpolation=cv2.INTER_AREA)
-            msk = cv2.resize(p.mask, (max(1, round(w * s)), max(1, round(h * s))),
-                             interpolation=cv2.INTER_NEAREST)
+            size = (max(1, round(w * s)), max(1, round(h * s)))
+            img = cv2.resize(p.image, size, interpolation=cv2.INTER_AREA)
+            msk = cv2.resize(p.mask, size, interpolation=cv2.INTER_NEAREST)
+            if pol is not None:
+                pol = cv2.resize(pol, size, interpolation=cv2.INTER_NEAREST)
         else:
             img, msk = p.image, p.mask
-        small.append((img.astype(np.float64) / 255.0, msk > 0, p.corner, s))
+        small.append((img.astype(np.float64) / 255.0, msk > 0, p.corner, s,
+                      pol > 0 if pol is not None else None))
 
     sums = np.zeros((n, n, 3))        # sums[i][j] = 겹침에서 i 의 평균 밝기
     counts = np.zeros((n, n))
     for i in range(n):
-        ia, ma, (ax, ay), sa = small[i]
+        ia, ma, (ax, ay), sa, _ = small[i]
         ha_i, wa_i = ma.shape
         ax_s, ay_s = ax * sa, ay * sa
         for j in range(i + 1, n):
             # 바운딩 박스로 빠르게 걸러 겹치지 않는 쌍은 건너뛴다
-            ib, mb, (bx, by), sb = small[j]
+            ib, mb, (bx, by), sb, _ = small[j]
             hb_j, wb_j = mb.shape
             bx_s, by_s = bx * sb, by * sb
             if ax_s + wa_i <= bx_s or bx_s + wb_j <= ax_s:
@@ -140,8 +151,8 @@ def solve_gains(patches: list[Patch], per_channel: bool = True,
 
 def _overlap(a, b):
     """두 축소 패치의 겹침에서 각자의 평균 색을 구한다."""
-    ia, ma, (ax, ay), sa = a
-    ib, mb, (bx, by), sb = b
+    ia, ma, (ax, ay), sa, pza = a
+    ib, mb, (bx, by), sb, pzb = b
     ax, ay = ax * sa, ay * sa
     bx, by = bx * sb, by * sb
     ha, wa = ma.shape
@@ -165,9 +176,40 @@ def _overlap(a, b):
     npx = int(both.sum())
     if npx == 0:
         return None
-    va = ia[ays:ays + h, axs:axs + w][both].mean(axis=0)
-    vb = ib[bys:bys + h, bxs:bxs + w][both].mean(axis=0)
-    return va, vb, npx
+    sub_a = ia[ays:ays + h, axs:axs + w]
+    sub_b = ib[bys:bys + h, bxs:bxs + w]
+    keep = both
+    # 한쪽에서만 어두운 큰 물체(삼각대 밑 레일 등)는 노출 차이가 아니라 서로 다른 피사체다. 평균에 넣으면 그
+    # 사진이 어둡다고 읽혀 게인이 크게 올라가고, 그 사진이 가진 주변 바닥이 환하게 뜬다. 이음선 소유권과 같은
+    # 판정(_one_sided_dark_objects)으로 겹침에서 그 물체를 뺀다. 소유권과 같은 곳에서만 빼도록 극지방 표시가
+    # 있으면 극지방 안의 어두운 화소만 본다. 밤 장면이나 역광처럼 노출 차이로 어두운 지평선 쪽까지 물체로
+    # 보면 게인 풀이에서 그 영역이 통째로 빠진다. 어두운 화소가 없을 때는 비싼 판정을 건너뛴다.
+    # 최소 크기만은 소유권과 일부러 다르다. 소유권은 사진이 덮은 넓이의 비율이라 작은 삼각대 다리나 행인을 그냥
+    # 두지만, 여기서는 겹침 넓이의 비율이다. 평균이 틀어지는 정도가 그 물체가 겹침에서 차지하는 몫에 비례해서,
+    # 겹침이 좁으면 사진 전체로는 작은 물체도 평균을 크게 끌기 때문이다(사진 기준으로 맞춰 재 보니 비네팅과
+    # 자동 노출을 켠 측정에서 라이브 원판과 최종 출력의 평균 차이가 오히려 늘었다).
+    thr = DARK_OBJ_V / 255.0
+    sub_pa = pza[ays:ays + h, axs:axs + w] if pza is not None else None
+    sub_pb = pzb[bys:bys + h, bxs:bxs + w] if pzb is not None else None
+    dark_a = (sub_a.max(axis=2) < thr) & both
+    dark_b = (sub_b.max(axis=2) < thr) & both
+    if sub_pa is not None:
+        dark_a &= sub_pa
+    if sub_pb is not None:
+        dark_b &= sub_pb
+    if dark_a.any() or dark_b.any():
+        full = both.astype(np.uint8) * 255
+        pair = [Patch(0, np.clip(sub_a * 255.0, 0, 255).astype(np.uint8), full, (0, 0),
+                      polar=sub_pa.astype(np.uint8) * 255 if sub_pa is not None else None),
+                Patch(1, np.clip(sub_b * 255.0, 0, 255).astype(np.uint8), full, (0, 0),
+                      polar=sub_pb.astype(np.uint8) * 255 if sub_pb is not None else None)]
+        for obj in _one_sided_dark_objects(pair, [(0, 0, w, h)] * 2, [full, full], h, w):
+            if obj is not None:
+                keep = keep & ~obj
+    npx = int(keep.sum())
+    if npx == 0:
+        return None
+    return sub_a[keep].mean(axis=0), sub_b[keep].mean(axis=0), npx
 
 
 def apply_gains(patches: list[Patch], gains: np.ndarray,
@@ -316,9 +358,43 @@ def apply_field(img: np.ndarray, corner: tuple[int, int],
 
 # ---------------------------------------------------------------- 심 찾기
 
+def _grow_owners_into_gaps(owner: np.ndarray, patches: list[Patch],
+                           fallback_masks: list[np.ndarray],
+                           canvas: tuple[int, int, int, int], steps: int = 6) -> None:
+    """소유자 없는 화소(틈)를 맞닿은 이웃 소유자 쪽으로 번지게 채운다. owner 를 제자리에서 고친다.
+
+    틈은 맞닿은 두 경계가 서로 다른 격자에서 반올림되어 한두 화소 폭으로 생긴다. 점수 동률로 아무 사진에나
+    주면 한 화소 두께의 엉뚱한 소유 띠가 멀티밴드에서 밝은 실선이 되므로, 틈은 가장 가까운 이웃에게 준다.
+    그 사진의 원래 유효 영역 안에서만 번진다.
+    """
+    x0, y0, _, _ = canvas
+    kern = np.ones((3, 3), np.uint8)
+    for _ in range(steps):
+        grown = cv2.dilate(owner, kern)             # 3x3 이웃 가운데 가장 큰 번호
+        ys, xs = np.nonzero((owner < 0) & (grown >= 0))
+        if len(ys) == 0:
+            return
+        labs = grown[ys, xs]
+        changed = False
+        for k in np.unique(labs):
+            sel = labs == k
+            fm = fallback_masks[int(k)]
+            py = ys[sel] - (patches[int(k)].corner[1] - y0)
+            px = xs[sel] - (patches[int(k)].corner[0] - x0)
+            inb = (py >= 0) & (py < fm.shape[0]) & (px >= 0) & (px < fm.shape[1])
+            ok = np.zeros(len(py), bool)
+            ok[inb] = fm[py[inb], px[inb]] > 0
+            if ok.any():
+                owner[ys[sel][ok], xs[sel][ok]] = k
+                changed = True
+        if not changed:
+            return
+
+
 def _assign_clean_owners(patches: list[Patch], score_maps: list[np.ndarray],
                          canvas: tuple[int, int, int, int],
-                         wrap_width: int = 0) -> None:
+                         wrap_width: int = 0,
+                         fallback_masks: list[np.ndarray] | None = None) -> None:
     """확대된 이음선/거리 점수를 전체 캔버스에서 단일 소유자(서로소)로 분할한다.
 
     패치마다 마스크를 부풀려 겹쳐 두면 MultiBandBlender 가 고주파 대역까지
@@ -326,6 +402,10 @@ def _assign_clean_owners(patches: list[Patch], score_maps: list[np.ndarray],
     반대로 단순 이진화하면 경계에 한두 픽셀 빈틈이 생겨 검은 실선이 뜬다.
     모든 유효 픽셀을 점수 최고 패치에 배타적으로 배정하면 빈틈도 고스트 띠도
     함께 사라지며, 360도 덧댐 구간도 좌우 동일 소유자로 일관되게 맞물린다.
+
+    fallback_masks(패치마다의 원래 유효 영역)를 주면, 현재 마스크 어디에도 안 든 화소(회랑이 서로 겹치지
+    않고 맞닿은 경계에서 작업 해상도 반올림 탓에 생기는 한두 화소 틈)도 맞닿은 이웃 소유자에게 준다.
+    이웃으로 닿지 않는 나머지만 점수가 높은 쪽에 준다.
     """
     x0, y0, cw, ch = canvas
     if cw <= 0 or ch <= 0:
@@ -348,6 +428,29 @@ def _assign_clean_owners(patches: list[Patch], score_maps: list[np.ndarray],
         score[dy0:dy0 + rh, dx0:dx0 + rw][win] = u_sub[win]
         owner[dy0:dy0 + rh, dx0:dx0 + rw][win] = k
 
+    if fallback_masks is not None and len(fallback_masks) == len(patches):
+        left = owner < 0
+        if left.any():
+            _grow_owners_into_gaps(owner, patches, fallback_masks, canvas)
+            left = owner < 0
+        if left.any():
+            score2 = np.full((ch, cw), -1, np.int16)
+            for k, (p, up) in enumerate(zip(patches, score_maps)):
+                ph, pw = p.mask.shape[:2]
+                dx, dy = p.corner[0] - x0, p.corner[1] - y0
+                sx0, sy0 = max(0, -dx), max(0, -dy)
+                dx0, dy0 = max(0, dx), max(0, dy)
+                rw = min(pw - sx0, cw - dx0)
+                rh = min(ph - sy0, ch - dy0)
+                if rw <= 0 or rh <= 0:
+                    continue
+                valid = ((fallback_masks[k][sy0:sy0 + rh, sx0:sx0 + rw] > 0)
+                         & left[dy0:dy0 + rh, dx0:dx0 + rw])
+                u_sub = up[sy0:sy0 + rh, sx0:sx0 + rw].astype(np.int16)
+                win = valid & (u_sub > score2[dy0:dy0 + rh, dx0:dx0 + rw])
+                score2[dy0:dy0 + rh, dx0:dx0 + rw][win] = u_sub[win]
+                owner[dy0:dy0 + rh, dx0:dx0 + rw][win] = k
+
     if wrap_width and 0 < wrap_width < cw:
         pad_l = (cw - wrap_width) // 2
         pad_r = cw - wrap_width - pad_l
@@ -365,15 +468,115 @@ def _assign_clean_owners(patches: list[Patch], score_maps: list[np.ndarray],
         rh = min(ph - sy0, ch - dy0)
         nm = np.zeros_like(p.mask)
         if rw > 0 and rh > 0:
-            keep = (owner[dy0:dy0 + rh, dx0:dx0 + rw] == k) & (p.mask[sy0:sy0 + rh, sx0:sx0 + rw] > 0)
+            ok_mask = fallback_masks[k] if fallback_masks is not None and len(fallback_masks) == len(patches) else p.mask
+            keep = (owner[dy0:dy0 + rh, dx0:dx0 + rw] == k) & (ok_mask[sy0:sy0 + rh, sx0:sx0 + rw] > 0)
             nm[sy0:sy0 + rh, sx0:sx0 + rw] = keep.astype(np.uint8) * 255
         p.mask = nm
+
+
+# 한 사진에서만 어두운 큰 물체(삼각대 밑 슬라이더 레일처럼 실제로 찍힌 피사체)는 통째로 그 사진이 갖는다.
+# 이웃 사진은 시차 때문에 그 자리의 바닥을 보여 주므로, 이음선이 어두운 덩어리 가운데를 지나면 레일이
+# 임의의 선으로 잘리고 그 경계가 멀티밴드에서 계단 모양 단단한 모서리로 남는다. 물체를 통째로 한 사진에
+# 주면 이음선은 물체의 실제 가장자리나 그 바깥 바닥을 따라간다. 칠하거나 메우는 것이 아니라 소유자만 정한다.
+# 삼각대 레일은 천저 둘레에만 있으므로 극지방(Patch.polar, |위도| >= 45도)의 화소만 본다. 캔버스 전체로
+# 보면 밤 장면이나 역광처럼 사진마다 노출이 크게 달라 한쪽만 어두운 지평선 쪽이 '물체'로 읽혀, 이음선이
+# 그 영역을 통째로 한 사진에 몰아주기 때문이다.
+DARK_OBJ_V = 40            # 이보다 어두우면(채널 최댓값, 8비트) 어두운 화소
+DARK_OBJ_GAP = 60          # 겹친 다른 사진이 이만큼 이상 밝으면 '한쪽만' 어두운 것
+DARK_OBJ_MIN_FRAC = 0.02   # 그 사진이 덮은 넓이 대비 최소 크기. 이보다 작은 삼각대 다리·행인은 그냥 둔다
+DARK_OBJ_REACH = 0.075     # 덩어리와 이만큼(덩어리 한 변 길이 대비)까지 떨어진 어두운 조각은 같은 물체로 본다
+
+
+def _one_sided_dark_objects(patches: list[Patch], boxes: list[tuple[int, int, int, int]],
+                            fulls: list[np.ndarray | None], sh: int, sw: int
+                            ) -> list[np.ndarray | None]:
+    """사진마다 '그 사진에서만 어두운 큰 덩어리'(작업 해상도 캔버스 크기 bool)를 구한다. 없으면 None.
+
+    min(Va, Vb) < DARK_OBJ_V 이고 |Va - Vb| > DARK_OBJ_GAP 인 화소 가운데 어두운 쪽이 이 사진인 곳이다.
+    가는 흰 선이나 나사 같은 밝은 구멍은 메워서 덩어리 하나로 보고, 가장자리의 반그림자까지 조금 부풀린다.
+
+    Patch.polar 가 있는 사진은 극지방 화소만 어두운 화소로 센다(없으면 전체). 같은 장소는 같은 광선이라
+    미리보기·라이브 원판·극 원판·최종 가이드 어디서 불러도 같은 곳이 후보가 된다.
+    덩어리의 최소 넓이는 넘겨 받은 영역에서 그 사진이 덮은 넓이의 DARK_OBJ_MIN_FRAC 이다.
+    """
+    top1 = np.full((sh, sw), -1, np.int16)      # 화소마다 가장 밝은 값, 그 사진, 두 번째로 밝은 값
+    top2 = np.full((sh, sw), -1, np.int16)
+    arg1 = np.full((sh, sw), -1, np.int16)
+    vmaps: list[np.ndarray | None] = []
+    polars: list[np.ndarray | None] = []        # 사진마다 극지방 화소(bool). None 이면 한정하지 않는다
+    for k, p in enumerate(patches):
+        if fulls[k] is None:
+            vmaps.append(None)
+            polars.append(None)
+            continue
+        dx, dy, nw, nh = boxes[k]
+        v_small = cv2.resize(p.image, (nw, nh), interpolation=cv2.INTER_AREA).max(axis=2)
+        v = np.full((sh, sw), -1, np.int16)
+        sx0, sy0 = max(0, -dx), max(0, -dy)
+        dx0, dy0 = max(0, dx), max(0, dy)
+        w, h = min(nw - sx0, sw - dx0), min(nh - sy0, sh - dy0)
+        v[dy0:dy0 + h, dx0:dx0 + w] = v_small[sy0:sy0 + h, sx0:sx0 + w]
+        v[fulls[k] == 0] = -1
+        vmaps.append(v)
+        if p.polar is not None:
+            pz = np.zeros((sh, sw), bool)
+            pz_small = cv2.resize(p.polar, (nw, nh), interpolation=cv2.INTER_NEAREST) > 0
+            pz[dy0:dy0 + h, dx0:dx0 + w] = pz_small[sy0:sy0 + h, sx0:sx0 + w]
+            polars.append(pz)
+        else:
+            polars.append(None)
+        first = v > top1
+        top2 = np.where(first, top1, np.where(v > top2, v, top2))
+        arg1 = np.where(first, k, arg1).astype(np.int16)
+        top1 = np.where(first, v, top1)
+
+    side = min(sh, sw)
+    close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * max(2, round(side * 0.012)) + 1,) * 2)
+    grow_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * max(1, round(side * 0.006)) + 1,) * 2)
+    edge_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    out: list[np.ndarray | None] = []
+    for k, v in enumerate(vmaps):
+        if v is None:
+            out.append(None)
+            continue
+        others = np.where(arg1 == k, top2, top1)
+        dark = (v >= 0) & (v < DARK_OBJ_V) & (others - v > DARK_OBJ_GAP)
+        if polars[k] is not None:
+            dark &= polars[k]
+        min_area = DARK_OBJ_MIN_FRAC * float((v >= 0).sum())
+        if float(dark.sum()) < min_area:
+            out.append(None)
+            continue
+        dark_u8 = dark.astype(np.uint8)
+        closed = cv2.morphologyEx(dark_u8, cv2.MORPH_CLOSE, close_k)
+        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        # 레일에 매달린 케이블처럼 덩어리에서 떨어진 어두운 조각은, 간격이 물체 크기의 일정 비율 안이면 같은
+        # 물체로 묶는다. 간격을 캔버스 변이 아니라 물체 크기에 맞추는 것은, 같은 장면이 미리보기·극 원판·
+        # 최종 가이드에서 서로 다른 배율로 그려져도 케이블이 한쪽에서만 빠지지 않게 하려는 것이다.
+        ext = max((np.sqrt(cv2.contourArea(c)) for c in contours), default=0.0)
+        reach = int(round(DARK_OBJ_REACH * ext))
+        if reach > (close_k.shape[0] - 1) // 2:
+            reach_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * reach + 1,) * 2)
+            closed = cv2.morphologyEx(dark_u8, cv2.MORPH_CLOSE, reach_k)
+            contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        blob = np.zeros((sh, sw), np.uint8)
+        for c in contours:
+            if cv2.contourArea(c) >= min_area:
+                cv2.drawContours(blob, [c], -1, 1, cv2.FILLED)     # 안쪽 구멍도 함께 메운다
+        if not blob.any():
+            out.append(None)
+            continue
+        # 사진 가장자리 두어 화소는 뺀다. 거기서는 작업 해상도 마스크와 원래 마스크가 한두 화소 어긋나서,
+        # 이웃 사진의 점수를 0 으로 눌러 두면 소유자 없는 가는 선(검은 실선)이 남는다.
+        inner = cv2.erode((v >= 0).astype(np.uint8), edge_k) > 0
+        out.append((cv2.dilate(blob, grow_k) > 0) & inner)
+    return out
 
 
 def distance_partition(patches: list[Patch], canvas: tuple[int, int, int, int],
                        work_scale: float = 0.35, wrap_width: int = 0,
                        corridor: float = 0.0,
-                       equirect_lat_spec: tuple[float, float] | None = None) -> None:
+                       equirect_lat_spec: tuple[float, float] | None = None) -> np.ndarray | None:
     """각 화소를 '자기 안쪽 깊숙이 있는' 사진에게 준다.
 
     천정이나 바닥처럼 모든 사진의 가장자리가 한데 모이는 곳에서는, 쌍끼리
@@ -385,19 +588,32 @@ def distance_partition(patches: list[Patch], canvas: tuple[int, int, int, int],
     있게 한다. equirect_lat_spec 이 주어지면 극점(삼각대·천저) 근처에서
     회랑 폭을 좁혀 비스듬한 가장자리 사진이 중앙을 끌고 다니지 못하게 한다.
     corridor <= 0 이면 깨끗한 단일 소유자 분할로 마무리한다.
+
+    한 사진에서만 어두운 큰 물체(_one_sided_dark_objects)는 통째로 그 사진이 갖는다. 극지방(Patch.polar)
+    안의 물체만 해당한다. 그런 물체가 있으면 그 자리(캔버스 크기 bool)를 돌려준다. 타일 렌더가 이음선을
+    원본 해상도로 다시 찾을 때 이 자리를 건드리지 않게 하려는 것이다. 없으면 None.
     """
     if len(patches) < 2:
-        return
+        return None
     x0, y0, cw, ch = canvas
     scale = float(np.clip(work_scale, 0.05, 1.0))
     sw, sh = max(8, round(cw * scale)), max(8, round(ch * scale))
     period = int(round(wrap_width * scale)) if wrap_width else 0
     wrap = 0 < period <= sw
+    # 모든 패치에 사진 안쪽 점수가 있으면 캔버스 화소 거리 대신 그걸 쓴다. 화소 거리는 투영마다
+    # 늘어나는 정도가 달라(정방형은 극에서 가로로 늘고 입체투영은 바깥이 늘어난다) 같은 사진이
+    # 천저를 미리보기에서는 옆 사진에게, 최종에서는 천저 사진에게 내줬다. 점수는 사진 좌표에서
+    # 잰 값이라 소유 규칙이 투영과 해상도에 상관없이 같고, 정방형 위도 정규화와 극점 회랑
+    # 좁히기 같은 투영별 보정도 필요 없다.
+    use_score = all(p.score is not None for p in patches)
+    if use_score:
+        equirect_lat_spec = None
 
     best_d = np.zeros((sh, sw), np.float32)
     best_i = np.full((sh, sw), -1, np.int16)
     dists: list[np.ndarray | None] = []
     boxes: list[tuple[int, int, int, int]] = []
+    fulls: list[np.ndarray | None] = []
 
     for k, p in enumerate(patches):
         ph, pw = p.mask.shape[:2]
@@ -416,10 +632,16 @@ def distance_partition(patches: list[Patch], canvas: tuple[int, int, int, int],
         h = min(nh - sy0, sh - dy0)
         if w <= 0 or h <= 0:
             dists.append(None)
+            fulls.append(None)
             continue
         full[dy0:dy0 + h, dx0:dx0 + w] = mk[sy0:sy0 + h, sx0:sx0 + w]
 
-        if wrap:
+        if use_score:
+            sc = cv2.resize(p.score, (nw, nh), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 65535.0
+            dist = np.zeros((sh, sw), np.float32)
+            dist[dy0:dy0 + h, dx0:dx0 + w] = sc[sy0:sy0 + h, sx0:sx0 + w]
+            dist[full == 0] = 0.0
+        elif wrap:
             # 좌우로 한 바퀴만큼 이어 붙여 재고 가운데만 되가져온다
             ext = np.hstack([full[:, sw - period:], full, full[:, :period]])
             d = cv2.distanceTransform((ext > 0).astype(np.uint8), cv2.DIST_L2, 3)
@@ -434,10 +656,35 @@ def distance_partition(patches: list[Patch], canvas: tuple[int, int, int, int],
             if dmax > 1e-3:
                 dist = dist / dmax
 
-        dists.append(dist if corridor > 0.0 else None)
+        dists.append(dist)
+        fulls.append(full)
+
+    protect: np.ndarray | None = None
+    if use_score:
+        # 어두운 큰 물체는 그 사진이 통째로 갖는다 (다른 사진의 점수를 0 으로, 그 사진은 어느 점수보다 높게)
+        dark = _one_sided_dark_objects(patches, boxes, fulls, sh, sw)
+        for k, dm in enumerate(dark):
+            if dm is not None:
+                for j, d in enumerate(dists):
+                    if d is not None and j != k:
+                        d[dm] = 0.0
+        for k, dm in enumerate(dark):
+            if dm is not None:
+                dists[k][dm] = 2.0
+        held = [dm for dm in dark if dm is not None]
+        if held:
+            union = np.logical_or.reduce(held).astype(np.uint8)
+            protect = cv2.resize(union, (cw, ch), interpolation=cv2.INTER_NEAREST) > 0
+
+    for k, dist in enumerate(dists):
+        if dist is None:
+            continue
         win = dist > best_d
         best_d[win] = dist[win]
         best_i[win] = k
+
+    if corridor <= 0.0:
+        dists = [None] * len(dists)       # 회랑이 없으면 아래 경로가 점수 배열을 쓰지 않는다
 
     if corridor > 0.0:
         pw_row = (_polar_weights_1d(sh, y0, ch, equirect_lat_spec, lat_start=62.0, lat_end=76.0)
@@ -464,7 +711,7 @@ def distance_partition(patches: list[Patch], canvas: tuple[int, int, int, int],
                 own[sy0:sy0 + h, sx0:sx0 + w] = keep_full[dy0:dy0 + h, dx0:dx0 + w]
             up = cv2.resize(own, (pw, ph), interpolation=cv2.INTER_LINEAR)
             p.mask = ((up > 80) & (p.mask > 0)).astype(np.uint8) * 255
-        return
+        return protect
 
     upsampled: list[np.ndarray] = []
     for k, p in enumerate(patches):
@@ -480,6 +727,7 @@ def distance_partition(patches: list[Patch], canvas: tuple[int, int, int, int],
             own[sy0:sy0 + h, sx0:sx0 + w] = own_full[dy0:dy0 + h, dx0:dx0 + w]
         upsampled.append(cv2.resize(own, (pw, ph), interpolation=cv2.INTER_LINEAR))
     _assign_clean_owners(patches, upsampled, canvas, wrap_width=wrap_width)
+    return protect
 
 
 def _local_norm_gray(gray: np.ndarray, mask: np.ndarray, sigma: float = 16.0) -> np.ndarray:
@@ -563,19 +811,27 @@ def find_seams(patches: list[Patch], method: str = "dp_color_grad",
 
     upsampled = [cv2.resize(sm, (w, h), interpolation=cv2.INTER_LINEAR)
                  for sm, (w, h) in zip(seamed, shapes)]
-    _assign_clean_owners(patches, upsampled, canvas, wrap_width=wrap_width)
+    _assign_clean_owners(patches, upsampled, canvas, wrap_width=wrap_width,
+                         fallback_masks=orig_masks if has_orig else None)
 
 
 def refine_seams_around_warped(patches: list[Patch], orig_masks: list[np.ndarray],
                                method: str, work_scale: float,
                                canvas: tuple[int, int, int, int],
                                wrap_width: int = 0,
-                               seam_warps: dict[int, SeamWarp] | None = None) -> None:
-    """시차 미세 정렬이 실제로 변위를 준 이음선 주변 좁은 띠만 열어 잔여 끊김을 피한다."""
+                               seam_warps: dict[int, SeamWarp] | None = None,
+                               radius: int | None = None,
+                               zone: np.ndarray | None = None) -> None:
+    """시차 미세 정렬이 실제로 변위를 준 이음선 주변 좁은 띠만 열어 잔여 끊김을 피한다.
+
+    radius 를 주면 띠의 반폭(화소)을 그 값으로 쓴다. 원본 해상도에서 이음선을 다시 찾을 때처럼
+    캔버스가 커서 기본 폭(8~20px)으로는 글자 사이 같은 틈에 닿지 못할 때 넓힌다.
+    zone(캔버스 크기의 bool)을 주면 그 안에서만 띠를 연다. 밖은 지금의 단일 소유자를 그대로 둔다.
+    """
     if len(patches) < 2 or method not in ("dp_color_grad", "graphcut"):
         return
     x0, y0, cw, ch = canvas
-    rad = int(np.clip(round(min(cw, ch) * 0.022), 8, 20))
+    rad = int(radius) if radius else int(np.clip(round(min(cw, ch) * 0.022), 8, 20))
     kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rad + 1, 2 * rad + 1))
 
     warped_zone: np.ndarray | None = None
@@ -602,6 +858,10 @@ def refine_seams_around_warped(patches: list[Patch], orig_masks: list[np.ndarray
         if not warped_zone.any():
             return
         warped_zone = cv2.dilate(warped_zone.astype(np.uint8), kern) > 0
+    elif zone is not None:
+        if zone.shape != (ch, cw) or not zone.any():
+            return
+        warped_zone = zone
 
     for p, om in zip(patches, orig_masks):
         if not p.mask.any():

@@ -320,11 +320,77 @@ def read_exif(path: Path | str) -> dict:
     return out
 
 
+# 기종별 센서 크기(mm, 긴 변 x 짧은 변). 이름 앞부분으로 찾으며 긴 접두사가 먼저다.
+# 35mm 환산 태그가 없는 파일(현상 프로그램이 내보낸 JPEG)에서도 초점거리만으로
+# 화각을 정확히 알 수 있게 한다.
+# 접두사만으로 찾으면 "NIKON D750" 이 "D7500"(APS-C)에, "CANON EOS R5" 가 "R50" 에 걸려 센서가
+# 틀어지므로 항목마다 걸리는 방식을 고른다.
+_EXACT = 0     # 이름이 정확히 같을 때만 ("CANON EOS R" 이 R5, R50 까지 삼키지 않게)
+_MODEL = 1     # 접두사 뒤에 숫자가 더 이어지지 않을 때만. "D750" 은 "D750"·"D750 II" 에는 걸리고 "D7500" 에는 안 걸린다
+_FAMILY = 2    # 접두사 뒤에 무엇이 와도 (소니 "ILCE-6" 은 6000~6700 이 전부 APS-C)
+_FF = (36.0, 24.0)
+_APSC = (23.5, 15.6)
+_CANON_APSC = (22.3, 14.9)
+_CANON_APSH = (27.9, 18.6)     # 1D Mark II~IV. 1D X·1Ds 는 풀프레임이라 따로 둔다
+_SENSOR_MM: tuple[tuple[str, tuple[float, float], int], ...] = tuple(sorted((
+    ("CANON EOS R", _FF, _EXACT),
+    ("CANON EOS R1", _FF, _MODEL), ("CANON EOS R3", _FF, _MODEL), ("CANON EOS R5", _FF, _MODEL),
+    ("CANON EOS R6", _FF, _MODEL), ("CANON EOS R8", _FF, _MODEL), ("CANON EOS RP", _FF, _MODEL),
+    ("CANON EOS 5D", _FF, _MODEL), ("CANON EOS 6D", _FF, _MODEL),
+    ("CANON EOS 1D X", _FF, _MODEL), ("CANON EOS 1D C", _FF, _MODEL), ("CANON EOS 1DS", _FF, _MODEL),
+    ("CANON EOS 1D", _CANON_APSH, _MODEL),
+    ("CANON EOS R7", _CANON_APSC, _MODEL), ("CANON EOS R10", _CANON_APSC, _MODEL),
+    ("CANON EOS R50", _CANON_APSC, _MODEL), ("CANON EOS R100", _CANON_APSC, _MODEL),
+    ("CANON EOS 80D", _CANON_APSC, _MODEL), ("CANON EOS 90D", _CANON_APSC, _MODEL),
+    ("SONY ILCE-1", _FF, _MODEL), ("SONY ILCE-7", _FF, _MODEL), ("SONY ILCE-9", _FF, _MODEL),
+    ("SONY ILCE-6", _APSC, _FAMILY),
+    ("NIKON Z 5", _FF, _MODEL), ("NIKON Z 6", _FF, _MODEL), ("NIKON Z 7", _FF, _MODEL),
+    ("NIKON Z 8", _FF, _MODEL), ("NIKON Z 9", _FF, _MODEL), ("NIKON Z F", _FF, _EXACT),
+    ("NIKON Z 50", _APSC, _MODEL), ("NIKON Z 30", _APSC, _MODEL), ("NIKON Z FC", _APSC, _EXACT),
+    ("NIKON D850", _FF, _MODEL), ("NIKON D810", _FF, _MODEL), ("NIKON D800", _FF, _MODEL),
+    ("NIKON D780", _FF, _MODEL), ("NIKON D750", _FF, _MODEL),
+    ("NIKON D7500", _APSC, _MODEL), ("NIKON D500", _APSC, _MODEL),
+), key=lambda t: -len(t[0])))
+
+
+def _prefix_hits(name: str, prefix: str, mode: int) -> bool:
+    """기종 이름이 표의 항목에 걸리는지 (걸리는 방식은 위 _EXACT/_MODEL/_FAMILY)."""
+    if mode == _EXACT:
+        return name == prefix
+    if not name.startswith(prefix):
+        return False
+    return mode == _FAMILY or not name[len(prefix):len(prefix) + 1].isdigit()
+
+
+def _sensor_from_model(make: str | None, model: str | None) -> tuple[float, float] | None:
+    """제조사·기종 이름으로 센서 크기를 찾는다. 모르는 기종이면 None.
+
+    기종 이름에 제조사가 이미 들어 있는 것("Canon EOS R5")과 없는 것("ILCE-7M4")이 섞여
+    있어서, 기종만과 제조사+기종 두 가지 이름으로 모두 찾아본다.
+    """
+    def norm(t: str) -> str:
+        # "Canon EOS-1D X Mark II" 처럼 하이픈이 든 이름도 "CANON EOS 1D" 접두사에 걸리게 한다.
+        # 소니("ILCE-7M4")와 니콘 접두사는 하이픈이 필요하므로 EOS 뒤의 것만 푼다.
+        return " ".join(t.upper().replace("EOS-", "EOS ").split())
+
+    names = []
+    if model:
+        names.append(norm(model))
+        if make:
+            names.append(norm(f"{make} {model}"))
+    for name in names:
+        for prefix, size, mode in _SENSOR_MM:
+            if _prefix_hits(name, prefix, mode):
+                return size
+    return None
+
+
 def estimate_hfov(path: Path | str, width: int, height: int) -> tuple[float, str]:
     """EXIF 로 가로 화각(도)을 추정한다. (값, 근거) 를 돌려준다.
 
-    35mm 환산 초점거리가 최우선이고, 없으면 센서 해상도 태그로 역산한다.
-    둘 다 없으면 보수적으로 50도를 쓴다 — 번들 조정이 결국 맞춰준다.
+    35mm 환산 초점거리가 최우선이고, 없으면 기종 센서 표, 그다음 센서 해상도 태그 순이다.
+    셋 다 없으면 보수적으로 50도를 쓴다 — 번들 조정이 결국 맞춰준다.
+    근거 문자열이 "EXIF" 로 시작하면 서버가 믿을 만한 값으로 다룬다.
     """
     ex = read_exif(path)
     portrait = height > width
@@ -336,6 +402,15 @@ def estimate_hfov(path: Path | str, width: int, height: int) -> tuple[float, str
         return float(math.degrees(2 * math.atan(frame / (2 * f35)))), f"EXIF 35mm 환산 {f35:.0f}mm"
 
     f = ex.get("focal_length")
+    if f and math.isfinite(f) and f > 0:
+        sensor = _sensor_from_model(ex.get("make"), ex.get("model"))
+        if sensor is not None:
+            # 현상 프로그램이 줄여 내보낸 JPEG 도 가로세로 비율은 센서와 같다.
+            # 사진의 가로 변이 센서의 긴 변인지 짧은 변인지만 보면 된다.
+            frame = sensor[1] if portrait else sensor[0]
+            return (float(math.degrees(2 * math.atan(frame / (2 * f)))),
+                    f"EXIF 초점거리 {f:.0f}mm + 기종 센서 {sensor[0]:g}x{sensor[1]:g}")
+
     fp_res, fp_unit, exif_w = ex.get("fp_x_res"), ex.get("fp_unit"), ex.get("exif_w")
     if (f and math.isfinite(f) and f > 0
             and fp_res and math.isfinite(fp_res) and fp_res > 0
@@ -345,10 +420,15 @@ def estimate_hfov(path: Path | str, width: int, height: int) -> tuple[float, str
         unit_mm = {2: 25.4, 3: 10.0, 4: 1.0, 5: 0.001}.get(u_key, 25.4)
         sensor_w = exif_w / fp_res * unit_mm
         if 1.0 < sensor_w < 100.0:
-            if portrait:                 # 센서 긴 변 -> 짧은 변(=사진의 가로)
+            # 방향 태그(5~8)로 눕혀 둔 카메라 원본은 ExifImageWidth 가 회전 전(센서 긴 변)이다.
+            # 화소를 직접 돌려 내보낸 파일(방향 1)은 이미 사진의 가로 변이라 그대로 쓴다.
+            if portrait and ex.get("orientation", 1) in (5, 6, 7, 8):
                 sensor_w *= min(width, height) / max(width, height)
+            # FocalPlaneXResolution 은 원본 센서 화소 밀도인데 ExifImageWidth 는 줄인 파일의 폭일 수
+            # 있다(현상 프로그램이 줄여 내보낸 JPEG 에서 센서 폭이 4mm 로 나와 화각이 15도가 되었다). 값을 확신할 수
+            # 없으므로 "EXIF" 로 시작하지 않는 근거를 붙여 서버가 기하 추정보다 앞세우지 않게 한다.
             return float(math.degrees(2 * math.atan(sensor_w / (2 * f)))), \
-                f"EXIF 초점거리 {f:.0f}mm + 센서 {sensor_w:.1f}mm"
+                f"초점면 해상도 추정 {f:.0f}mm, 센서 {sensor_w:.1f}mm"
 
     if f and math.isfinite(f) and f > 1:
         # 크롭바디(1.5x)를 가정한 마지막 수단

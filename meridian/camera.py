@@ -60,6 +60,61 @@ def matrix_to_ypr(r: np.ndarray) -> tuple[float, float, float]:
     return float(yaw), float(pitch), float(roll)
 
 
+# ---------------------------------------------------------------- 시차 모델 (노달점 어긋남)
+
+# 수평선 근처 광선이 지면과 만나는 거리의 상한(지면 높이의 배수). 그보다 먼 곳은 무한원으로 본다.
+GROUND_T_MAX = 50.0
+
+
+@dataclass
+class Rig:
+    """삼각대 회전축에서 렌즈 노달점까지의 어긋남과 지면.
+
+    삼각대 위에서 사진을 돌려 찍으면 렌즈 노달점이 회전축과 몇 cm 어긋나 있어, 가까운 바닥은
+    사진마다 다르게 보인다. 순수 회전 모델은 이걸 설명하지 못해서 바닥 제어점이 자세를 계속
+    끌어당겼고(점 오차 중앙값 10px 이상), 이음선마다 바닥 타일이 계단처럼 어긋났다.
+
+    모델은 단 다섯 개의 수로 이 시차를 설명한다. 회전축은 월드 원점이고, 지면은 원점에서 아래로
+    1 만큼 떨어진 평면이다. 길이의 단위는 지면까지의 높이(카메라 높이)이므로 실제 길이는 몰라도
+    된다. 지면 위쪽(수평선 위)은 무한히 멀다고 본다.
+    """
+
+    ox: float = 0.0           # 카메라 좌표계에서 본 노달점 위치 (회전축 기준, 지면 높이 단위)
+    oy: float = 0.0
+    oz: float = 0.0
+    nx: float = 0.0           # 월드 좌표계에서 아래를 가리키는 지면 법선 (단위 벡터)
+    ny: float = 1.0
+    nz: float = 0.0
+
+    def active(self) -> bool:
+        return abs(self.ox) + abs(self.oy) + abs(self.oz) > 1e-6
+
+    def offset(self) -> np.ndarray:
+        return np.array([self.ox, self.oy, self.oz], np.float64)
+
+    def down(self) -> np.ndarray:
+        n = np.array([self.nx, self.ny, self.nz], np.float64)
+        return n / max(float(np.linalg.norm(n)), 1e-12)
+
+
+def parallax_rays(rays: np.ndarray, rot: np.ndarray, rig: Rig) -> np.ndarray:
+    """파노라마 광선(회전축에서 나가는 단위 광선)을 노달점이 어긋난 카메라가 본 광선으로 바꾼다.
+
+    광선이 지면과 만나는 점을 구하고, 카메라 중심(= R @ 노달점 위치)에서 그 점을 향하는 방향을
+    돌려준다. 수평선 위로 향하는 광선은 아주 먼 점으로 보므로 그대로(회전만) 남는다.
+    rot 은 그 카메라의 회전(카메라 -> 월드)이다.
+    """
+    r = np.asarray(rays, dtype=np.float64)
+    shape = r.shape
+    v = r.reshape(-1, 3)
+    n = rig.down()
+    c = rot @ rig.offset()
+    t = 1.0 / np.maximum(v @ n, 1.0 / GROUND_T_MAX)
+    d = v * t[:, None] - c
+    d /= np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-12)
+    return d.reshape(shape)
+
+
 # ---------------------------------------------------------------- 렌즈
 
 @dataclass

@@ -54,9 +54,21 @@ class ControlPoint:
     weight: float = 1.0
     enabled: bool = True
     error: float = 0.0          # 최근 번들 조정의 잔차(픽셀)
+    auto_off: bool = False      # 정렬이 이상치로 꺼 둔 점 (다시 정렬할 때 후보로 다시 평가한다)
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+# FLANN 랜덤 kd-트리는 분할 축을 난수로 고른다. 시드를 고정하지 않으면 같은 사진도 실행마다 다른 이웃을
+# 내서 제어점이 달라지고, 그 위에서 푸는 렌즈 묶음과 이상치 제거까지 매번 다른 해로 갔다.
+# OpenCV 의 난수는 스레드마다 따로라서, 색인을 만드는 바로 그 스레드에서 시드를 정해야 한다.
+FLANN_SEED = 20240
+
+
+def _flann_index(desc: np.ndarray):
+    cv2.setRNGSeed(FLANN_SEED)
+    return cv2.flann_Index(desc, dict(algorithm=1, trees=4))
 
 
 @dataclass
@@ -153,7 +165,7 @@ def _remove_self_ambiguous(pts: np.ndarray, desc: np.ndarray,
         return pts, desc
 
     # 이미지 내부 KNN (자기 자신 포함 3개)
-    index = cv2.flann_Index(desc, dict(algorithm=1, trees=4))
+    index = _flann_index(desc)
     k = min(3, n)
     idx, dist = index.knnSearch(desc, k, params=dict(checks=32))
     dist = np.sqrt(np.maximum(dist, 0.0))
@@ -214,7 +226,7 @@ def _shortlist_pairs(usable: list[FeatureSet], max_pairs_per_image: int,
     owner = np.concatenate([np.full(len(s.descriptors), i, np.int32) for i, s in enumerate(usable)])
     n = len(all_desc)
     k = min(32, n)
-    index = cv2.flann_Index(all_desc, dict(algorithm=1, trees=4))
+    index = _flann_index(all_desc)
 
     pair_votes: dict[tuple[int, int], int] = defaultdict(int)
     for start in range(0, n, chunk):
@@ -273,7 +285,7 @@ def candidate_pairs(sets: list[FeatureSet], neighbors: int = 12,
         return {}
 
     descs = [np.ascontiguousarray(s.descriptors, np.float32) for s in usable]
-    trees = [cv2.flann_Index(d, dict(algorithm=1, trees=4)) for d in descs]
+    trees = [_flann_index(d) for d in descs]
     locks = [threading.Lock() for _ in usable]
     img_ids = [s.image_id for s in usable]
 
@@ -332,6 +344,7 @@ def verify_pair(fa: FeatureSet, fb: FeatureSet, matches: list[tuple[int, int]],
     ib = np.array([m[1] for m in matches], np.int32)
     pa, pb = fa.keypoints[ia], fb.keypoints[ib]
 
+    cv2.setRNGSeed(FLANN_SEED + 7919 * fa.image_id + fb.image_id)   # 쌍마다 고정 (스레드 순서와 무관)
     H, mask = cv2.findHomography(pa, pb, cv2.USAC_MAGSAC, reproj_thresh,
                                  maxIters=8000, confidence=0.9995)
     if H is None or mask is None:
@@ -633,6 +646,7 @@ def find_control_points(proxies: dict[int, np.ndarray], scales: dict[int, float]
             sets.append(fut.result())
             completed += 1
             note("detect", completed / max(1, len(ids)), f"특징점 검출 {completed}/{len(ids)}장")
+    sets.sort(key=lambda fs: fs.image_id)
 
     # 2단계: 후보 쌍 찾기 (쌍별 비율 검증 + 양방향 일관성)
     note("match", 0.0, "겹치는 쌍 찾는 중…")
@@ -655,14 +669,19 @@ def find_control_points(proxies: dict[int, np.ndarray], scales: dict[int, float]
         with ThreadPoolExecutor(max_workers=n_workers) as pool:
             futures = [pool.submit(_verify, (pair, matches))
                        for pair, matches in sorted(pairs.items())]
+            # 제어점 순서가 스레드 끝나는 순서에 따라 바뀌면 번들 조정의 시작점도 바뀐다.
+            # 진행률은 끝나는 대로 알리되 결과는 쌍 순서대로 모은다.
+            n_found = 0
             for fut in as_completed(futures):
+                verified_count += 1
+                n_found += len(fut.result()[1])
+                note("verify", verified_count / len(pairs),
+                     f"쌍 검증 {verified_count}/{len(pairs)} — 제어점 {n_found}개")
+            for fut in futures:
                 pair, found = fut.result()
                 if found:
                     cps.extend(found)
                     stats["pairs_kept"] += 1
-                verified_count += 1
-                note("verify", verified_count / len(pairs),
-                     f"쌍 검증 {verified_count}/{len(pairs)} — 제어점 {len(cps)}개")
 
     # 끊어진 그룹이 남아 있으면 그룹 간 다리 쌍(저대비 천정 포함)을 추가로 시험해 잇는다
     extra_cps, extra_kept = _bridge_disconnected(sets, set(pairs), cps,

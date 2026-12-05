@@ -20,7 +20,7 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 
 import cv2
@@ -31,7 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import features, live, optimize as opt, photometric, render, sysmem
-from .camera import ImageParams, Lens, pixels_to_rays, rays_to_pixels, rotation_matrix, lens_inverse_lut
+from .camera import ImageParams, Lens, Rig, pixels_to_rays, rays_to_pixels, rotation_matrix, lens_inverse_lut
 from .features import ControlPoint
 from .images import SUPPORTED_EXT, build_proxy, build_thumb, cache_key, imwrite, register
 from .project import Project, RenderSettings
@@ -460,6 +460,45 @@ class AlignReq(BaseModel):
     mode: str = opt.MODE_FULL
     straighten: bool = True
     max_features: int = 10000
+    parallax: bool = True             # 노달점 어긋남(시차)을 모델에 넣어 바닥을 맞출지
+
+
+def _apply_straighten(p: Project, images: dict[int, ImageParams]) -> None:
+    """수평을 맞추고, 월드 좌표계가 돈 만큼 시차 모델의 지면 법선도 같이 돌린다."""
+    r_fix = opt.straighten_matrix(images)
+    p.params.update(opt.straighten(images))
+    if r_fix is not None and p.rig.active():
+        n = r_fix @ p.rig.down()
+        p.rig = Rig(p.rig.ox, p.rig.oy, p.rig.oz, float(n[0]), float(n[1]), float(n[2]))
+
+
+def _merged_lens_ids(p: Project, ids: list[int]) -> dict[int, int]:
+    """이전 정렬이 화각 차이로 나눈 렌즈 묶음을, 같은 렌즈로 찍은 사진끼리 다시 하나로 합친 대응표(사진 id -> 렌즈 id).
+
+    다시 정렬할 때 이전에 나뉜 묶음에서 출발하면 그 묶음이 굳어 버린다. 사진을 처음 등록할 때와 같은
+    기준(크기, EXIF 렌즈·초점거리, 화각 힌트)으로 되돌린 뒤 정렬이 필요하면 다시 나눈다.
+    프로젝트는 건드리지 않는다. 풀다가 취소되거나 실패해도 이전 자세와 렌즈가 그대로 남아야 하므로,
+    합친 렌즈는 정렬이 끝나 결과를 한 번에 반영할 때 함께 들어간다.
+    """
+    def key(i: int):
+        im = p.images[i]
+        return (im.width, im.height, im.exif.get("lens"),
+                round(im.exif.get("focal_length") or 0, 1), round(float(im.fov_hint), 1))
+
+    lens_of = {i: p.params[i].lens_id for i in ids}
+    by_key: dict[tuple, list[int]] = {}
+    for i in ids:
+        by_key.setdefault(key(i), []).append(i)
+    for users in by_key.values():
+        keep = min(lens_of[i] for i in users)
+        for i in users:
+            lens_of[i] = keep
+    return lens_of
+
+
+def _cp_state(c) -> tuple:
+    """정렬 중에 사용자가 제어점을 바꿨는지 알아보는 지문 (PATCH 가 건드릴 수 있는 값들)."""
+    return (c.enabled, c.auto_off, c.weight, c.xa, c.ya, c.xb, c.yb)
 
 
 @app.post("/api/align")
@@ -507,23 +546,32 @@ def align(req: AlignReq):
                 manual = [c for c in p.control_points if c.kind != "auto"]
                 p.control_points = manual + cps
 
+        lens_of = _merged_lens_ids(p, ids)
         progress("solve", 0.8, "초기 자세 추정 중…")
-        cps = list(p.control_points)
-        if not cps:
+        # 정렬 도중에는 복사본으로 풀고, 끝나면 한 번에 반영한다. 이상치 제거가 점을 하나씩 껐다 켰다 하는
+        # 중간 상태를 GET 이 읽지 않게 하기 위해서다. 지난번 정렬이 꺼 둔 점은 이번에 다시 평가한다.
+        # 목록과 그 시점의 상태를 한 번에 잡는다. 잠금 밖에서 따로 읽으면 그 사이에 추가·삭제·PATCH 가
+        # 끼어들 수 있고, 끝에서 반영할 때 정렬 중 사용자가 바꾼 켜짐 상태를 옛 값으로 덮어쓴다.
+        with LOCK:
+            originals = list(p.control_points)
+            seen = [_cp_state(c) for c in originals]
+        if not originals:
             raise ValueError("제어점을 찾지 못했습니다. 사진이 실제로 겹치는지 확인해 주세요")
+        cps = [replace(c) for c in originals]
+        for c in cps:
+            if c.auto_off:
+                c.enabled, c.auto_off = True, False
         trusted = all(str(p.images[i].fov_source).startswith("EXIF") for i in ids)
         init, f_ref, groups = opt.initial_guess(
             cps, p.sizes(), {i: p.images[i].fov_hint for i in ids}, anchor=p.anchor,
             trusted_fov=trusted)
         for i, q in init.items():
-            if i in p.params:
-                q.lens_id = p.params[i].lens_id
+            if i in lens_of:
+                q.lens_id = lens_of[i]
 
-        work_lenses = {lid: Lens(**vars(lens)) for lid, lens in p.lenses.items()}
+        work_lenses = {lid: Lens(**vars(p.lenses[lid])) for lid in sorted(set(lens_of.values()))}
         for lid, lens in work_lenses.items():
-            users = [i for i in ids if p.params[i].lens_id == lid]
-            if not users:
-                continue
+            users = [i for i in ids if lens_of[i] == lid]
             w_u = p.images[users[0]].width
             fov_ref = (
                 float(np.clip(
@@ -536,32 +584,111 @@ def align(req: AlignReq):
             hint = p.images[users[0]].fov_hint
             hint_f = (w_u / (2.0 * float(np.tan(np.radians(np.clip(hint, 5.0, 170.0)) / 2.0)))
                       if w_u > 0 else 0.0)
-            if trusted and f_ref > 0 and hint_f > 0 and max(hint_f / f_ref, f_ref / hint_f) <= 2.2:
+            if (trusted and f_ref > 0 and hint_f > 0
+                    and max(hint_f / f_ref, f_ref / hint_f) <= opt.FOV_HINT_TOLERANCE):
                 lens.fov = hint
             else:
                 # EXIF 화각이 없거나 리사이즈로 어긋났으면 초기 추정 초점거리와 맞춘다.
                 lens.fov = fov_ref
+
+        # 초기 자세가 제어점을 얼마나 설명하는지 재 둔다. 이 값이 크면 번들 조정이 지역
+        # 최소에 갇힐 수 있다. 제어점으로는 이어진 사진이 초기 단계에서 떨어져 나갔다면
+        # (init 그룹이 제어점 그룹보다 많다) 단위 회전에서 출발하게 되므로 따로 알린다.
+        warnings: list[str] = []
+        init_pts = [c for c in cps if c.enabled and c.kind in ("auto", "manual")
+                    and c.img_a in init and c.img_b in init and c.img_a != c.img_b]
+        init_err = opt.evaluate_errors(init_pts, init, work_lenses, p.sizes())
+        init_rms = float(np.sqrt(np.mean(init_err ** 2))) if init_err.size else 0.0
+        cp_groups = opt._components(ids, [(c.img_a, c.img_b) for c in cps
+                                          if c.enabled and c.img_a != c.img_b])
+        cp_groups = sorted(cp_groups, key=len, reverse=True)
+        if len(groups) > len(cp_groups) and cp_groups:
+            main_cp = set(cp_groups[0])
+            lost = sorted(i for g in groups[1:] for i in g if i in main_cp)
+            if lost:
+                names = ", ".join(Path(p.images[i].path).name for i in lost)
+                warnings.append(f"초기 자세 미연결: {names}")
+                progress("solve", 0.85, f"초기 자세 미연결: {names}")
 
         progress("solve", 0.86, "번들 조정 — 자세 + 화각")
         anchor_use = p.anchor
         if groups and len(groups[0]) >= 2 and (anchor_use is None or anchor_use not in groups[0]):
             anchor_use = groups[0][0]
         r = opt.optimize(cps, init, work_lenses, p.sizes(), opt.MODE_POSITION_FOV, anchor_use)
+        r0 = r                       # 렌즈 묶음을 나눌 때 왜곡이 오염되기 전 자세에서 다시 출발한다
+        rms_all = r.rms
+        prune_info: dict = {}
         if req.mode in (opt.MODE_FULL, opt.MODE_EVERYTHING):
-            progress("solve", 0.95, "번들 조정 — 렌즈 왜곡 포함")
-            r = opt.optimize(cps, r.images, r.lenses, p.sizes(), req.mode, anchor_use)
+            r_par = None
+            if req.parallax:
+                # 순수 회전으로는 바닥 제어점이 끝내 안 맞는다 (삼각대 회전축과 노달점이 어긋남).
+                # 어긋남 3개와 지면 기울기 2개를 더해 푼다. 아래 순수 회전 해에서 출발하면 바닥
+                # 시차를 메우느라 렌즈 왜곡이 뒤틀려 있어 좋은 해로 못 넘어오는 일이 있으므로,
+                # 자세와 화각만 푼 해에서 곧바로 시작하고 순수 회전 해는 비교와 대체용으로 둔다.
+                progress("solve", 0.90, "삼각대 시차 모델 풀기…")
+                r_par = opt.optimize(cps, r.images, r.lenses, p.sizes(), req.mode, anchor_use,
+                                     rig=opt.default_rig(r.images), solve_rig=True)
+            progress("solve", 0.94, "번들 조정 — 렌즈 왜곡 포함")
+            r_plain = opt.optimize(cps, r.images, r.lenses, p.sizes(), req.mode, anchor_use)
+            r = r_plain
+            rms_all = r.rms
+            # 시차 모델은 맞는 점이 눈에 띄게 늘 때만 쓴다 (노달점이 맞는 촬영이면 어긋남이 0 에 가깝다)
+            if opt.prefer_rig(r_plain, r_par, p.sizes()):
+                r = r_par
+                rms_all = r.rms
+            # 사진마다 화각이 다르면(줌 링이 미끄러지거나 초점 거리가 달라서) 렌즈를 묶음으로 나눠
+            # 푼다. 한 렌즈로 풀면 그 차이가 가장자리 어긋남으로 남아 점의 절반이 이상치가 된다.
+            progress("solve", 0.95, "사진별 화각 차이 확인 중…")
+            # 이번에 안 푸는(비활성) 사진이 쓰는 렌즈 번호는 새 묶음이 가져가면 안 된다
+            r_split = opt.split_lens_groups(
+                cps, r0, r, p.sizes(), req.mode, anchor_use,
+                reserved_ids={q.lens_id for i, q in p.params.items() if i not in lens_of})
+            if r_split is not None:
+                r = r_split
+                rms_all = r.rms
+                fovs = sorted({round(l.fov, 2) for l in r.lenses.values()})
+                warnings.append("사진마다 화각이 달라 렌즈를 %d묶음으로 나눠 풀었습니다 (화각 %s도)"
+                                % (len(fovs), ", ".join(f"{v:.2f}" for v in fovs)))
+            progress("solve", 0.96, "이상치 제어점 정리 중…")
+            r, prune_info = opt.prune_and_reoptimize(
+                cps, r, p.sizes(), req.mode, anchor_use,
+                on_round=lambda k, n: progress("solve", 0.96 + 0.012 * k / n,
+                                               f"이상치 제어점 정리 중… ({k + 1}/{n})"))
+            warnings.extend(prune_info.get("warnings", []))
+            n0, n_off = prune_info.get("start_active", 0), prune_info.get("disabled", 0)
+            if n0 and n_off > 0.30 * n0:
+                # 점이 너무 많이 꺼지면 진짜 오류가 가려질 수 있다. 사용자가 알아야 한다.
+                msg = f"제어점 {n0}개 중 {n_off}개({100 * n_off / n0:.0f}%)를 이상치로 껐습니다."
+                worst = prune_info.get("pair_off", [])[:6]
+                if worst:
+                    names = ", ".join(
+                        f"{Path(p.images[a].path).stem}-{Path(p.images[b].path).stem} ({off}/{tot})"
+                        for a, b, off, tot in worst)
+                    msg += f" 점 대부분이 꺼진 사진 쌍: {names}."
+                warnings.append(msg + " 렌즈 모델이 사진과 맞지 않거나, 촬영 중 움직인 것·가까운 물체의 "
+                                "시차가 많을 수 있습니다")
 
         with LOCK:
             if anchor_use is not None:
                 p.anchor = anchor_use
             p.params.update(r.images)
             p.lenses.update(r.lenses)
+            # 합쳐지거나 나뉘면서 더는 쓰이지 않는 렌즈를 정리한다 (이전 정렬이 나눠 둔 묶음 포함)
+            used = {q.lens_id for q in p.params.values()}
+            for lid in [k for k in p.lenses if k not in used]:
+                p.lenses.pop(lid, None)
+                p.vignetting.pop(lid, None)
+            p.rig = r.rig if r.rig is not None else Rig()
             for c, e in zip(r.points, r.per_point):
                 c.error = float(e)
+            for orig, c, st in zip(originals, cps, seen):
+                if _cp_state(orig) != st:
+                    continue        # 정렬 중 사용자가 손댄 점은 사용자의 값을 지킨다
+                orig.enabled, orig.auto_off, orig.error = c.enabled, c.auto_off, c.error
             p.optimized = True
             p.last_rms = r.rms
             if req.straighten:
-                p.params.update(opt.straighten(p.aligned_params()))
+                _apply_straighten(p, p.aligned_params())
             p.layout = compute_layout(p.aligned_params(), p.lenses, p.sizes(),
                                       p.settings.projection)
             # 다시 정렬하면 사진이 덮는 범위가 달라진다. 화각은 처음 그릴 때 새로 맞춘다.
@@ -576,10 +703,16 @@ def align(req: AlignReq):
             raise
         except Exception as e:
             progress("photo", 0.99, f"비네팅 추정 건너뜀 ({e})")
-        return {"rms": r.rms, "max_error": r.max_error, "control_points": len(cps),
+        return {"rms": prune_info.get("rms_enabled", r.rms), "rms_all": rms_all,
+                "max_error": r.max_error, "control_points": len(cps),
+                "p95": prune_info.get("p95"),
+                "pruned": prune_info.get("disabled", 0),
+                "init_groups": len(groups), "init_rms": init_rms,
+                "warnings": warnings,
+                "rig": vars(p.rig) if p.rig.active() else None,
                 "groups": [len(g) for g in p.cp_stats()["groups"]],
                 "fov": {str(i): l.fov for i, l in p.lenses.items()},
-                "converged": r.converged}
+                "converged": r.converged, "budget_hit": r.budget_hit}
 
     return {"job": run_job(work, "자동 정렬 중")}
 
@@ -601,8 +734,17 @@ def _estimate_photometric(p: Project, progress=None) -> dict:
         if progress:
             progress("photo", 0.97 + 0.02 * frac, f"렌즈 비네팅 재는 중… (표본 {n_samples:,}개)")
 
+    # 화각만 따로 푼 렌즈 묶음(정렬이 한 렌즈를 줄별로 나눈 것)은 물리적으로 같은 렌즈다. 비네팅을 렌즈
+    # id 마다 따로 풀면 줄마다 곡선이 달라져 줄 경계에 밝기 띠가 생기므로, 주인 렌즈로 모아 한 번만
+    # 풀고 묶인 id 마다 같은 값을 복사해 둔다.
+    ties = opt.infer_lens_ties(p.lenses)
+    lens_of = {i: p.params[i].lens_id for i in ids}
     vig, expo, flare, rms = photometric.solve(
-        samples, ids, {i: p.params[i].lens_id for i in ids}, progress=solve_progress)
+        samples, ids, {i: ties.get(lid, lid) for i, lid in lens_of.items()}, progress=solve_progress)
+    for lid in set(lens_of.values()):
+        owner = ties.get(lid, lid)
+        if lid != owner and owner in vig:
+            vig[lid] = replace(vig[owner])
     with LOCK:
         p.vignetting = vig
         p.photo_exposure = expo
@@ -638,13 +780,15 @@ def reoptimize(req: OptimizeReq):
         if not active:
             raise ValueError("활성화된 이미지가 없습니다")
         progress("solve", 0.3, "번들 조정 중…")
+        # 정렬이 푼 시차 모델은 고정한 채로 자세와 렌즈만 다시 푼다 (손으로 고친 점을 존중)
         r = opt.optimize(p.control_points, active, p.lenses, p.sizes(),
-                         req.mode, p.anchor)
+                         req.mode, p.anchor, rig=p.rig if p.rig.active() else None,
+                         lens_ties=opt.infer_lens_ties(p.lenses))
         with LOCK:
             p.params.update(r.images)
             p.lenses.update(r.lenses)
             if req.straighten:
-                p.params.update(opt.straighten(p.active_params()))
+                _apply_straighten(p, p.active_params())
             for c, e in zip(r.points, r.per_point):
                 c.error = float(e)
             p.optimized = True
@@ -653,6 +797,7 @@ def reoptimize(req: OptimizeReq):
                                       p.settings.projection)
         live.invalidate()
         return {"rms": r.rms, "max_error": r.max_error, "converged": r.converged,
+                "budget_hit": r.budget_hit,
                 "fov": {str(i): l.fov for i, l in p.lenses.items()}}
     return {"job": run_job(work, "최적화 중")}
 
@@ -660,7 +805,7 @@ def reoptimize(req: OptimizeReq):
 @app.post("/api/straighten")
 def do_straighten():
     with LOCK:
-        P().params.update(opt.straighten(P().active_params()))
+        _apply_straighten(P(), P().active_params())
         P().layout = None
     live.invalidate()
     return project_payload()
@@ -735,6 +880,7 @@ def patch_cp(index: int, req: CPPatch):
             raise HTTPException(404, "없는 제어점")
         if req.enabled is not None:
             cps[index].enabled = req.enabled
+            cps[index].auto_off = False       # 사용자가 정한 상태는 다시 정렬해도 뒤집지 않는다
         if req.weight is not None:
             cps[index].weight = req.weight
         if req.xa is not None:
@@ -969,7 +1115,7 @@ def layout_info():
     if not p.active_ids or not p.params:
         return {"full_size": [0, 0], "native_size": [0, 0], "megapixels": 0.0}
     full = render._layout_for(p)
-    native = compute_layout(p.active_params(), p.lenses, p.sizes(),
+    native = compute_layout(p.aligned_params(), p.lenses, p.sizes(),
                             p.settings.projection, center=full.center,
                             fov=(p.settings.hfov, p.settings.vfov))
     return {"full_size": [full.w, full.h], "native_size": [native.w, native.h],
@@ -990,12 +1136,12 @@ def preview(req: PreviewReq):
         p = P()
         if (req.center_yaw is not None or req.center_pitch is not None
                 or req.center_roll is not None):
-            base = p.layout or compute_layout(p.active_params(), p.lenses, p.sizes(),
+            base = p.layout or compute_layout(p.aligned_params(), p.lenses, p.sizes(),
                                               p.settings.projection)
             cy = np.radians(req.center_yaw) if req.center_yaw is not None else base.center_yaw
             cp = np.radians(req.center_pitch) if req.center_pitch is not None else base.center_pitch
             cr = np.radians(req.center_roll) if req.center_roll is not None else base.center_roll
-            p.layout = compute_layout(p.active_params(), p.lenses, p.sizes(),
+            p.layout = compute_layout(p.aligned_params(), p.lenses, p.sizes(),
                                       p.settings.projection, center=(cy, cp, cr))
         render.ensure_fov(p)
         img, lay, evs = render.render_preview(p, CACHE, req.max_dim,
@@ -1004,7 +1150,7 @@ def preview(req: PreviewReq):
         imwrite(CACHE / name, img, [cv2.IMWRITE_JPEG_QUALITY, 88])
         _sweep_previews(CACHE, keep=5)
         full = render._layout_for(p, center=lay.center)
-        native = compute_layout(p.active_params(), p.lenses, p.sizes(),
+        native = compute_layout(p.aligned_params(), p.lenses, p.sizes(),
                                 p.settings.projection, center=lay.center,
                                 fov=(p.settings.hfov, p.settings.vfov))
         return {"url": f"/api/cache/{name}", "width": img.shape[1], "height": img.shape[0],
