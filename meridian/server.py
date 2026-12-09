@@ -49,6 +49,16 @@ if sys.stderr is not None and not faulthandler.is_enabled():
     except (RuntimeError, ValueError, OSError):
         pass
 
+# 윈도우에서 출력이 파이프나 파일로 가면 파이썬은 cp1252 같은 지역 코드페이지로 쓴다.
+# 그러면 한글 로그 한 줄(print)이 UnicodeEncodeError 로 내보내기 작업 전체를 실패시킨다.
+# UTF-8 로 바꾸고, 그래도 못 쓰는 글자는 바꿔 써서 로그가 작업을 깨지 않게 한다.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        if _stream is not None and (getattr(_stream, "encoding", "") or "").lower().replace("-", "") != "utf8":
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
