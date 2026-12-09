@@ -78,9 +78,10 @@
 **출력**
 
 - 가로 픽셀을 직접 지정하거나 배율(5~400%)로. 상한은 없다
-- JPEG · TIFF(LZW) · PNG(투명 포함)
-- 기가픽셀 출력은 타일 스트리밍으로 렌더한다. 캔버스를 디스크에 memmap 으로 잡으므로
-  16GB 맥에서도 수십억 화소를 낸다
+- JPEG · TIFF(LZW, 큰 파일은 Deflate·BigTIFF) · PNG(투명 포함)
+- 기가픽셀 출력은 타일 스트리밍으로 렌더한다. 캔버스를 디스크에 memmap 으로 잡고, 동시에
+  그리는 타일 수는 그때 남은 메모리에 맞춰 조절한다. PNG 와 큰 TIFF 도 줄 묶음으로 나눠
+  쓰므로 출력 크기만큼 메모리를 더 쓰지 않는다. 한계는 [큰 파노라마 내보내기](#큰-파노라마-내보내기--exporting-large-panoramas) 를 본다
 - 구면 파노라마에는 GPano/XMP 메타데이터를 심는다. 파노라마 뷰어가 바로 알아본다
 
 ## 설치
@@ -152,6 +153,8 @@ meridian/          엔진 (파이썬) — 플랫폼 공용
   render.py        미리보기와 타일 스트리밍 최종 렌더
   live.py          끌어서 돌릴 때 쓰는 빠른 재투영
   xmp.py           GPano 메타데이터
+  encode.py        큰 PNG·TIFF 를 줄 묶음으로 쓰는 인코더 (BigTIFF 포함)
+  sysmem.py        남은 메모리 읽기, 렌더 예산과 동시 실행 문턱
   project.py       프로젝트 상태와 저장
   server.py        로컬 HTTP API
 mac/Sources/       macOS 화면 (Swift · AppKit)
@@ -243,8 +246,10 @@ MERIDIAN_DUMP_LAYOUT=1 ./dist/Meridian.app/Contents/MacOS/Meridian   # 각 칸�
 MERIDIAN_TRACE=1            # 사진을 물리고 그리는 호출을 따라간다
 MERIDIAN_START_MODE=cp      # 제어점 화면으로 바로 연다
 MERIDIAN_PROJECT=<절대경로>  # 저장해 둔 프로젝트를 열고 시작한다
-MERIDIAN_WORKERS=4          # 내보낼 때 동시에 그릴 타일 수
+MERIDIAN_WORKERS=4          # 내보낼 때 동시에 그릴 타일 수의 상한 (실제 수는 남은 메모리가 정한다)
+MERIDIAN_RENDER_BUDGET_MB=6000   # 최종 렌더가 쓸 메모리 예산을 직접 정한다
 MERIDIAN_DATA=<경로>         # 캐시·프로젝트를 둘 곳 (윈도우 기본: %LOCALAPPDATA%\Meridian)
+MERIDIAN_RECOVER=1          # 앱이 죽은 엔진을 되살릴 때만 쓴다. 없으면 엔진이 켜지며 지난 복구 스냅숏을 버린다
 ```
 
 ## 알아 둘 것
@@ -259,6 +264,38 @@ MERIDIAN_DATA=<경로>         # 캐시·프로젝트를 둘 곳 (윈도우 기�
   때문이다. **빈 곳 채우기**를 켜면 주변 색으로 메우지만, 실제로 찍힌 내용은 아니다
 - OpenCV 5 의 `VoronoiSeamFinder` 와 `NoSeamFinder` 는 파이썬 바인딩에서 세그폴트가 난다.
   그래서 선택지에 두지 않았다
+
+### 큰 파노라마 내보내기 / Exporting large panoramas
+
+사진이 많거나 크면 결과가 수억~수십억 화소가 된다. 이럴 때 알아 둘 것:
+
+- **JPEG 는 한 변이 최대 65,500px 다.** 넘으면 내보내기를 시작하기 전에 알려 주고 TIFF 로
+  바꿀지 묻는다. 가로폭을 줄여도 된다
+- **4GB 를 넘는 TIFF 는 BigTIFF 로 저장한다.** 일부 프로그램은 BigTIFF 를 열지 못한다
+- **메모리가 모자라면 느려진다.** 남은 메모리에 맞춰 동시에 그리는 타일을 줄이므로,
+  엔진이 꺼지는 대신 시간이 더 걸린다
+- **임시 공간이 필요하다.** 출력 화소당 약 4바이트(임시 캔버스)와 결과 파일 크기만큼이다.
+  모자라면 시작하기 전에 알려 준다
+- 엔진 기록은 맥 `~/Library/Application Support/Meridian/engine.log`, 윈도우
+  `%LOCALAPPDATA%\Meridian\engine.log` 에 있다. 엔진이 내보내기 도중 꺼지면 화면이 이유와
+  이 위치를 알려 주고, 엔진을 다시 켜 작업하던 상태를 되살린다
+- 저장은 임시 파일에 쓴 뒤 바꿔 넣는다. 도중에 실패하거나 취소해도 같은 이름의 기존 결과가
+  깨지지 않는다
+
+Very large outputs (hundreds of millions to billions of pixels):
+
+- **JPEG is limited to 65,500 px per side.** Meridian checks this before exporting and offers
+  to switch to TIFF; you can also reduce the width.
+- **TIFF files over 4 GB are written as BigTIFF**, which some programs cannot open.
+- **Low memory makes export slower, not fatal.** Fewer tiles are rendered at once based on the
+  memory that is free right now, instead of the engine being killed.
+- **Scratch space is required**: about 4 bytes per output pixel for the temporary canvas, plus
+  the size of the result file. If there is not enough, you are told before the render starts.
+- The engine log is `~/Library/Application Support/Meridian/engine.log` on macOS and
+  `%LOCALAPPDATA%\Meridian\engine.log` on Windows. If the engine dies during an export, the app
+  shows the likely cause and this path, restarts the engine and restores your working state.
+- Files are written to a temporary name and then swapped in, so a failed or cancelled export
+  never damages an existing result.
 
 ## 라이선스
 

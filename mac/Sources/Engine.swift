@@ -12,6 +12,8 @@ final class Engine {
         case decode(String)
         case job(String)
         case cancelled
+        /// 엔진 프로세스가 작업 도중 죽었다. 메시지에 추정 원인과 로그 위치가 들어 있다.
+        case crashed(String)
 
         var errorDescription: String? {
             switch self {
@@ -20,12 +22,16 @@ final class Engine {
             case .decode(let m):        return "응답을 읽지 못했습니다: \(m)"
             case .job(let m):           return m
             case .cancelled:            return "취소했습니다"
+            case .crashed(let m):       return m
             }
         }
     }
 
     private let stateLock = NSLock()
     private var process: Process?
+    /// 엔진이 죽었을 때의 종료 정보. stop() 으로 끈 것은 기록하지 않는다.
+    private var lastExit: (reason: Process.TerminationReason, status: Int32)?
+    private var logHandle: FileHandle?
     private(set) var port: Int = 0
     private let session: URLSession
     private let probeSession: URLSession
@@ -42,10 +48,108 @@ final class Engine {
         probeSession = URLSession(configuration: pcfg)
     }
 
+    // MARK: - 로그
+
+    /// 엔진의 데이터 폴더. 엔진(server._data_root)과 같은 규칙이다.
+    static var dataDirURL: URL {
+        if let d = ProcessInfo.processInfo.environment["MERIDIAN_DATA"], !d.isEmpty {
+            return URL(fileURLWithPath: d)
+        }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("Meridian")
+    }
+
+    static var logURL: URL { dataDirURL.appendingPathComponent("engine.log") }
+
+    /// 엔진의 출력과 오류를 받을 로그 파일을 연다. 열지 못하면 nil (그때는 버린다).
+    ///
+    /// 예전에는 출력을 버려서 엔진이 죽어도 이유를 알 길이 없었다.
+    private func openLog() -> FileHandle? {
+        let fm = FileManager.default
+        let url = Self.logURL
+        do {
+            try fm.createDirectory(at: Self.dataDirURL, withIntermediateDirectories: true)
+            // 한 파일이 끝없이 자라지 않게 5MB 가 넘으면 한 세대만 남기고 넘긴다
+            if let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber,
+               size.int64Value > 5_000_000 {
+                let old = Self.dataDirURL.appendingPathComponent("engine.1.log")
+                try? fm.removeItem(at: old)
+                try? fm.moveItem(at: url, to: old)
+            }
+            if !fm.fileExists(atPath: url.path) {
+                guard fm.createFile(atPath: url.path, contents: nil) else { return nil }
+            }
+            guard let h = FileHandle(forWritingAtPath: url.path) else { return nil }
+            h.seekToEndOfFile()
+            let stamp = ISO8601DateFormatter().string(from: Date())
+            h.write(Data("\n=== 엔진 시작 \(stamp) ===\n".utf8))
+            return h
+        } catch {
+            return nil
+        }
+    }
+
+    /// 새 엔진 프로세스에 로그와 종료 감시를 붙인다. (비동기 문맥에서 잠금을 쓰지 않으려고 따로 뺐다)
+    private func attachLog(to p: Process) {
+        closeLog()
+        stateLock.lock()
+        lastExit = nil
+        stateLock.unlock()
+        let log = openLog()
+        p.standardOutput = log ?? FileHandle.nullDevice
+        p.standardError = log ?? FileHandle.nullDevice
+        p.terminationHandler = { [weak self] proc in
+            guard let self else { return }
+            self.stateLock.lock()
+            // stop() 은 process 를 먼저 비우므로, 여기서 아직 같은 프로세스면 우리가 끈 게 아니다
+            if self.process === proc {
+                self.lastExit = (proc.terminationReason, proc.terminationStatus)
+            }
+            self.stateLock.unlock()
+        }
+        stateLock.lock()
+        logHandle = log
+        stateLock.unlock()
+    }
+
+    private func closeLog() {
+        stateLock.lock()
+        let h = logHandle
+        logHandle = nil
+        stateLock.unlock()
+        try? h?.close()
+    }
+
+    /// 엔진이 스스로 죽었다면 그 이유를 사람이 읽을 말로 돌려준다. 멀쩡하거나 우리가 끈 것이면 nil.
+    func crashDescription() -> String? {
+        stateLock.lock()
+        let p = process
+        let info = lastExit
+        stateLock.unlock()
+        if let p, p.isRunning { return nil }
+        guard let info else { return nil }
+        let head: String
+        switch info.reason {
+        case .uncaughtSignal where info.status == SIGKILL:
+            head = "시스템이 엔진을 강제로 종료했습니다. 메모리가 부족했을 가능성이 큽니다. 다른 큰 앱을 닫거나 출력 크기를 줄여 다시 시도해 주세요."
+        case .uncaughtSignal where info.status == SIGBUS:
+            head = "디스크 공간이 부족했거나 임시 파일을 쓰지 못했을 수 있습니다."
+        case .uncaughtSignal:
+            head = "엔진이 예기치 않게 종료됐습니다 (신호 \(info.status))."
+        default:
+            head = "엔진이 예기치 않게 종료됐습니다 (코드 \(info.status))."
+        }
+        return head + "\n기록: " + Self.logURL.path
+    }
+
     // MARK: - 수명 주기
 
     /// 번들 안의 파이썬으로 엔진을 띄우고 응답할 때까지 기다린다.
-    func start() async throws {
+    ///
+    /// `recover` 는 '내보내다 죽은 엔진을 되살리는 재시작' 일 때만 true 다. 아니면 엔진은 지난 세션이
+    /// 남긴 복구 스냅숏을 버리고 시작한다 (엉뚱한 프로젝트가 되살아나는 것을 막는다).
+    func start(recover: Bool = false) async throws {
         guard let res = Bundle.main.resourceURL else {
             throw EngineError.job("앱 리소스 폴더를 찾지 못했습니다")
         }
@@ -76,9 +180,11 @@ final class Engine {
         env["OMP_NUM_THREADS"] = "1"
         // 앱이 강제 종료돼도 엔진이 혼자 남지 않도록 제 pid 를 알려 둔다
         env["MERIDIAN_PARENT_PID"] = "\(ProcessInfo.processInfo.processIdentifier)"
+        // 셸에서 물려받은 값이 새 세션의 스냅숏을 살리지 못하게 매번 정한다
+        env.removeValue(forKey: "MERIDIAN_RECOVER")
+        if recover { env["MERIDIAN_RECOVER"] = "1" }
         p.environment = env
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
+        attachLog(to: p)
         try p.run()
         setProcess(p, port: chosenPort)
 
@@ -106,6 +212,7 @@ final class Engine {
         process = nil
         port = 0
         stateLock.unlock()
+        defer { closeLog() }
         guard let p, p.isRunning else { return }
         p.terminate()
         // 곱게 끝나지 않으면 확실히 끊는다
@@ -239,14 +346,18 @@ final class Engine {
     func run(_ path: String, _ body: Any = [:],
              onStart: ((String) -> Void)? = nil,
              onProgress: @escaping (Double, String) -> Void) async throws -> [String: Any] {
-        let started = try await postRaw(path, body)
+        let started: [String: Any]
+        do { started = try await postRaw(path, body) }
+        catch { throw await crashAware(error) }
         if started["cancelled"] as? Bool == true { return [:] }
         guard let jid = started["job"] as? String else { return started }
         // 취소 버튼이 이 id 로 서버에 중단을 알린다
         if let onStart { await MainActor.run { onStart(jid) } }
 
         while true {
-            let data = try await send("GET", "/api/job/\(jid)")
+            let data: Data
+            do { data = try await send("GET", "/api/job/\(jid)") }
+            catch { throw await crashAware(error) }
             guard let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 throw EngineError.decode("작업 상태")
             }
@@ -260,6 +371,15 @@ final class Engine {
             }
             try await Task.sleep(nanoseconds: 140_000_000)
         }
+    }
+
+    /// 연결이 끊긴 오류는 엔진이 죽어서일 수 있다. 종료 정보가 잡히면 이유를 담은 오류로 바꾼다.
+    private func crashAware(_ error: Error) async -> Error {
+        if error is EngineError { return error }
+        // 종료 핸들러가 정보를 남길 시간을 잠깐 준다
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        if let msg = crashDescription() { return EngineError.crashed(msg) }
+        return error
     }
 
     /// 돌고 있는 작업을 중단시킨다. 서버는 다음 진행 보고에서 스스로 풀린다.

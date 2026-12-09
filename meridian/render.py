@@ -13,10 +13,13 @@
 
 from __future__ import annotations
 
+import errno
 import gc
 import itertools
 import math
 import os
+import re
+import shutil
 import threading
 import time
 import uuid
@@ -35,7 +38,7 @@ from .blend import (Patch, SeamWarp, _assign_clean_owners, apply_field,
                     refine_seams_around_warped, solve_gains)
 from .camera import ImageParams, Lens, Rig
 from .images import build_proxy, imwrite, read_image
-from . import photometric, sysmem
+from . import encode, photometric, sysmem
 from .project import Project, RenderSettings
 from . import xmp
 from .warp import (PanoLayout, auto_center, compute_layout, fit_fov, warp_image,
@@ -51,7 +54,22 @@ TILE_SEAM_REFINE = True   # 타일마다 이음선을 다시 찾기 (가는 구�
 SEAM_REFINE_MAX_LAT = 60.0  # 이음선 재탐색은 수평선에서 위아래 이 각도 안에서만 (도)
 GUIDE_DIM = 1800          # 최종 출력의 가이드(이음선·노출을 구하는 축소본) 긴 변
 GUIDE_SEAM_DIM = 1200     # 그 가이드에서 이음선을 찾는 작업 해상도 긴 변
-RENDER_CACHE_BUDGET_MB = 5000     # 원본 디코딩 결과를 붙들어 둘 상한
+JPEG_MAX_SIDE = 65500             # libjpeg 가 한 변에 허용하는 최대 화소. 넘으면 인코더가 조용히 실패한다
+TIFF_OPENCV_MAX_RAW = 2 * 1024 ** 3   # 비압축 크기가 이 이하면 OpenCV 로 쓴다 (클래식 4GiB 안에 든다). 넘으면 encode.write_tiff
+REMAP_CHUNK = 16384               # cv2.remap 은 한 변이 32767 이상이면 실패한다 (OpenCV 5.0.0 실측)
+
+# 최종 렌더의 메모리 배분. 예산 B (sysmem.render_budget_mb) 를 아래 몫으로 나눠
+# 원본 캐시, 디코딩 임시 사본, 동시에 도는 타일이 서로 넘치지 않게 한다.
+# 값은 16GB 맥에서 학교(29장 32MP)와 광주(20장 2.8MP) 세트로 잰 것이다. 렌더 직전 엔진 풋프린트가
+# 750~900MB, 타일 하나가 겹침 5~13장에서 200~300MB 였다 (워커를 1·2·4·7 로 바꿔 최대 풋프린트의 차이로 잼).
+RESERVE_MB = 900            # 파이썬·OpenCV·가이드 단계가 남기는 고정 몫
+TILE_BASE_MB = 150          # 타일 하나가 겹치는 사진 수와 무관하게 쓰는 작업 공간 (멀티밴드 피라미드 등)
+TILE_PER_IMAGE_MB = 20      # 타일에 겹치는 사진 한 장마다 더 쓰는 양 (워핑 조각과 마스크). 실측보다 조금 넉넉히
+DECODE_SHARE = 0.15         # 원본을 읽어 줄이고 보정하는 동안의 임시 사본에 줄 몫
+CACHE_SHARE = 0.30          # 디코딩한 원본을 붙들어 두는 캐시 몫
+CACHE_MAX_MB = 5000         # 캐시 상한 (더 줘도 이득이 없다)
+DECODE_PEAK_PLAIN = 2.5     # 보정이 없을 때 장당 디코딩 순간 최대치 (원본 대비 배수)
+DECODE_PEAK_CORRECTED = 9.0 # 비네팅·노출·미광 보정이 있으면 float 사본이 생겨 훨씬 커진다
 
 
 def _env_int(name: str) -> int:
@@ -60,12 +78,6 @@ def _env_int(name: str) -> int:
         return v if v > 0 else 0
     except ValueError:
         return 0
-
-
-def _cache_budget_mb() -> int:
-    # 원본 디코딩 캐시는 많을수록 빠르지만, 고정 5GB 는 메모리 4GB 인 PC 에서 엔진을
-    # 통째로 꺼지게 한다. 남은 메모리에 맞춰 줄인다.
-    return _env_int("MERIDIAN_CACHE_MB") or sysmem.budget_mb(RENDER_CACHE_BUDGET_MB)
 
 
 def _worker_count() -> int:
@@ -88,15 +100,6 @@ def _decode_workers() -> int:
     return max(1, min(8, os.cpu_count() or 4))
 
 
-def _mb_per_image(project: Project) -> float:
-    """원본 한 장을 BGR 로 펼쳤을 때의 크기(MB)."""
-    sizes = [(im.width, im.height) for im in project.images.values() if im.enabled]
-    if not sizes:
-        return 100.0
-    w, h = max(sizes, key=lambda t: t[0] * t[1])
-    return max(1.0, w * h * 3 / 1e6)
-
-
 @dataclass
 class RenderReport:
     width: int
@@ -106,6 +109,8 @@ class RenderReport:
     path: str | None = None
     exposure_ev: list[float] | None = None
     tiles: int = 0
+    bigtiff: bool = False           # TIFF 를 BigTIFF 로 썼는지 (일부 프로그램은 못 연다)
+    workers: int = 0                # 동시에 돌린 타일 수의 상한
 
 
 def ensure_fov(project: Project, center: tuple[float, ...] | None = None,
@@ -409,7 +414,7 @@ def _draw_seams(canvas: np.ndarray, patches: list[Patch], masks: list[np.ndarray
         over[gy[keep], gx[keep]] = palette[k % len(palette)]
     return cv2.addWeighted(canvas, 0.45, over, 0.55, 0)
 
-def extend_uncovered(canvas, covered, feather: float = 1.5) -> None:
+def extend_uncovered(canvas, covered, feather: float = 1.5, progress=None) -> None:
     """사진이 덮지 않은 곳을 가장 가까운 덮인 화소 색으로 채운다 (제자리 수정).
 
     미리보기와 내보내기가 다르게 보이던 원인이 여기였다. 미리보기는 합성할 때
@@ -420,6 +425,9 @@ def extend_uncovered(canvas, covered, feather: float = 1.5) -> None:
     기가픽셀 캔버스를 통째로 메모리에 올릴 수 없으므로, 축소한 판에서 가장 가까운
     색을 구한 뒤 가로줄 단위로 되돌린다. 빈 곳은 하늘처럼 매끄러운 면이라 이
     근사가 눈에 띄지 않는다. 덮인 곳은 한 화소도 건드리지 않는다.
+
+    progress(frac) 은 줄 묶음마다 불린다 (취소 통로). cv2.remap 은 한 변이 32767 이상이면
+    실패하므로 열도 REMAP_CHUNK 폭으로 나눠 부른다 — 좌표는 절대값 그대로라 결과는 같다.
     """
     h, w = covered.shape[:2]
     step = max(1, int(np.ceil(max(w, h) / 2000.0)))
@@ -436,23 +444,32 @@ def extend_uncovered(canvas, covered, feather: float = 1.5) -> None:
     if feather > 0:
         filled = cv2.GaussianBlur(filled, (0, 0), feather)
 
-    band = max(1, 4_000_000 // max(1, w))       # 한 번에 다룰 줄 수
+    band = min(REMAP_CHUNK, max(1, 4_000_000 // max(1, w)))   # 한 번에 다룰 줄 수
     for y0 in range(0, h, band):
         y1 = min(h, y0 + band)
+        if progress:
+            progress(y0 / h)
         gap = np.asarray(covered[y0:y1]) == 0
         if not gap.any():
             continue
-        
-        # 확대 시 줄마다 끊어 크기를 키우면 이음매가 생긴다. cv2.remap 으로 
+
+        # 확대 시 줄마다 끊어 크기를 키우면 이음매가 생긴다. cv2.remap 으로
         # 전체 축소판(filled) 위에서의 float 좌표를 직접 구해 화소를 가져온다.
-        map_x = np.arange(w, dtype=np.float32) / step
         map_y = np.arange(y0, y1, dtype=np.float32) / step
-        mx, my = np.meshgrid(map_x, map_y)
-        up = cv2.remap(filled, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        
         block = np.asarray(canvas[y0:y1])
-        block[gap] = up[gap]
+        for x0 in range(0, w, REMAP_CHUNK):
+            x1 = min(w, x0 + REMAP_CHUNK)
+            g = gap[:, x0:x1]
+            if not g.any():
+                continue
+            map_x = np.arange(x0, x1, dtype=np.float32) / step
+            mx, my = np.meshgrid(map_x, map_y)
+            up = cv2.remap(filled, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            part = block[:, x0:x1]
+            part[g] = up[g]
         canvas[y0:y1] = block
+    if progress:
+        progress(1.0)
 
 
 # ---------------------------------------------------------------- 최종 출력
@@ -492,6 +509,91 @@ def sweep_scratch(cache_dir: Path) -> None:
                 pass
 
 
+class ExportError(Exception):
+    """사용자에게 그대로 보여 줄 내보내기 오류. kind: jpeg_limit, disk_space, write_failed."""
+
+    def __init__(self, message: str, kind: str):
+        super().__init__(message)
+        self.kind = kind
+
+
+# 결과 파일의 화소당 바이트 추정치. 실제 파노라마에서 잰 값(JPEG 0.2, TIFF 1.0~1.3, PNG 1.1)에
+# 합성 사진처럼 압축이 안 되는 경우를 감안해 넉넉히 잡았다.
+_OUT_BYTES_PER_PX = {"jpg": 0.6, "tif": 2.2, "png": 3.0}
+_GIB = 1024 ** 3
+
+
+def _existing_parent(p: Path | str) -> Path:
+    """아직 없는 폴더라면 있는 가장 가까운 윗 폴더 (볼륨을 알아내는 데 쓴다)."""
+    p = Path(p).absolute()
+    while not p.exists() and p.parent != p:
+        p = p.parent
+    return p
+
+
+def _free_bytes(p: Path) -> int | None:
+    """p 가 있는 볼륨의 남은 바이트. MERIDIAN_DISK_FREE_MB 로 정해 줄 수 있다 (시험용)."""
+    env = os.environ.get("MERIDIAN_DISK_FREE_MB", "")
+    if env.isascii() and env.isdigit():
+        return int(env) * 1024 * 1024
+    try:
+        return shutil.disk_usage(p).free
+    except OSError:
+        return None
+
+
+def _same_volume(a: Path, b: Path) -> bool:
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return True                 # 모르면 같은 볼륨으로 보고 합쳐서 잰다 (더 보수적이다)
+
+
+def export_issues(project: Project, cache_dir: Path, out_path: Path | str | None = None,
+                  lay: PanoLayout | None = None, fmt: str | None = None) -> list[dict]:
+    """이 크기·형식으로는 저장이 안 되는 이유들. 타일을 그리기 전에 몇 ms 로 알 수 있다.
+
+    예전에는 수 분을 렌더한 뒤 마지막 저장에서야 '저장하지 못했습니다' 만 보였다.
+    형식은 out_path 확장자를 먼저 보고, 없으면 fmt, 그것도 없으면 설정을 따른다.
+    out_path 를 모르면(레이아웃 조회) 캐시 볼륨의 임시 캔버스만 따진다.
+    """
+    s = project.settings
+    lay = lay or _layout_for(project)
+    W, H = lay.w, lay.h
+    ext = Path(out_path).suffix.lower().lstrip(".") if out_path else ""
+    f = ext or (fmt or s.format or "jpg").lower().lstrip(".")
+    f = {"jpeg": "jpg", "tiff": "tif"}.get(f, f)
+
+    issues: list[dict] = []
+    if f == "jpg" and max(W, H) > JPEG_MAX_SIDE:
+        ok_w = math.floor(JPEG_MAX_SIDE * W / max(W, H))
+        issues.append({"kind": "jpeg_limit", "message": (
+            f"이 크기({W}×{H})는 JPEG로 저장할 수 없습니다. JPEG는 한 변이 최대 {JPEG_MAX_SIDE:,}픽셀입니다. "
+            f"형식을 TIFF나 PNG로 바꾸거나 가로폭을 {ok_w:,}px 이하로 줄여 주세요.")})
+
+    # 임시 캔버스는 화소당 4바이트(색 3 + 덮임 마스크 1)이고 여유를 1GiB 둔다
+    canvas_b = 4.0 * W * H + _GIB
+    out_b = W * H * _OUT_BYTES_PER_PX.get(f, 1.0)
+    if f == "jpg" and s.gpano:
+        out_b = out_b * 2 + 0.25 * _GIB       # XMP 를 끼우느라 결과 파일의 사본이 잠깐 하나 더 생긴다
+    cache_vol = _existing_parent(cache_dir)
+    if out_path is None:
+        groups = [(cache_vol, canvas_b, 0.0)]
+    else:
+        out_vol = _existing_parent(Path(out_path).parent)
+        groups = ([(cache_vol, canvas_b, out_b)] if _same_volume(cache_vol, out_vol)
+                  else [(cache_vol, canvas_b, 0.0), (out_vol, 0.0, out_b)])
+    for vol, c, o in groups:
+        free = _free_bytes(vol)
+        if free is not None and c + o > free:
+            issues.append({"kind": "disk_space", "message": (
+                f"디스크 공간이 부족합니다. 필요 약 {(c + o) / 1e9:.1f} GB"
+                f"(임시 캔버스 {c / 1e9:.1f} GB + 결과 파일 약 {o / 1e9:.1f} GB), "
+                f"남은 공간 {free / 1e9:.1f} GB. 출력 크기를 줄이거나 공간을 확보해 주세요.")})
+            break
+    return issues
+
+
 def render_final(project: Project, out_path: Path, cache_dir: Path,
                  progress=None) -> RenderReport:
     """원본 해상도로 렌더해 파일로 쓴다.
@@ -510,10 +612,14 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
     if not ids:
         raise ValueError("활성화된 이미지가 없습니다")
 
+    # 크기와 형식이 저장 가능한지 타일을 그리기 전에 본다 — 수 분 뒤에야 실패하는 일을 막는다
+    issues = export_issues(project, cache_dir, out_path, lay)
+    if issues:
+        raise ExportError("\n".join(i["message"] for i in issues), issues[0]["kind"])
+
     interp = INTERP.get(s.interpolation, cv2.INTER_CUBIC)
-    # 워커당 독점 메모리는 타일 크기(1500x1500)에 비례해 작지만, 워커 수가 늘면 캐시에 유지해야 할
-    # 원본 이미지도 늘어난다. 메모리 제한으로 인해 너무 적은 워커가 뜨지 않게 공식을 현실화한다.
-    workers = min(_worker_count(), sysmem.workers(_mb_per_image(project) * 0.5 + 150))
+    # 동시에 돌 타일 수는 코어 수(MERIDIAN_WORKERS 가 상한)이고, 실제 메모리는 아래 MemoryGate 가 지킨다.
+    max_workers = _worker_count()
 
     # 원본을 얼마나 미리 줄일지는 사진마다 따로 정한다 (아래 _source_scale).
     src_scales: dict[int, float] = {}
@@ -524,7 +630,7 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
             progress(stage, frac, message)
 
     # 1) 프록시에서 전역 게인과 이음선 마스크를 먼저 구한다
-    tick("plan", 0.02, "노출과 이음선 계산 중…")
+    tick("plan", 0.0, "노출과 이음선 계산 중…")
     guide_scale = min(1.0, float(GUIDE_DIM) / max(lay.w, lay.h))
     guide_lay = lay.scaled(guide_scale)
     guide_pad = guide_lay.wrap_pad()
@@ -532,7 +638,13 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
                     guide_lay.w + 2 * guide_pad, guide_lay.h)
     guides: dict[int, tuple[np.ndarray, tuple[int, int]]] = {}
 
+    guide_counter = itertools.count(1)
+    guide_lock = threading.Lock()
+
     def guide_patch(i: int) -> Patch | None:
+        with guide_lock:                  # 사진마다 취소 지점을 둔다
+            k = next(guide_counter)
+        tick("plan", 0.02 * k / len(ids), f"가이드 {k}/{len(ids)}")
         src = project.images[i]
         proxy, _ = build_proxy(src.path, cache_dir)
         vig, expo, flare = project.photometric_for(i)
@@ -605,17 +717,12 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
         guides[p.image_id] = (p.mask, p.corner)
     del gpatches
 
-    # 2) 캔버스를 디스크에 잡는다 — 기가픽셀도 메모리를 넘기지 않는다
-    canvas_path = Path(cache_dir) / f"canvas_{uuid.uuid4().hex[:12]}.dat"
-    canvas = np.memmap(canvas_path, dtype=np.uint8, mode="w+", shape=(lay.h, lay.w, 3))
-    covered = np.memmap(canvas_path.with_suffix(".mask"), dtype=np.uint8,
-                        mode="w+", shape=(lay.h, lay.w))
-
     # 3) 이미지별 캔버스 점유 사각형을 미리 구해 타일마다 후보를 좁힌다
     cell = int(np.clip(-(-max(lay.w, lay.h) // 1500), 8, 64))
     grids: dict[int, np.ndarray] = {}
     rects: dict[int, tuple[int, int, int, int]] = {}
-    for i in ids:
+    for k, i in enumerate(ids, 1):
+        tick("plan", 0.05, f"사진 범위 계산 {k}/{len(ids)}")
         src = project.images[i]
         g = _coverage_grid(project.params[i], project.lenses[project.params[i].lens_id],
                            lay, (src.width, src.height), cell, project.rig)
@@ -629,19 +736,70 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
                                           project.lenses[project.params[i].lens_id],
                                           lay, (src.width, src.height), r)
 
-    tiles: list[tuple[int, int]] = []
+    # 타일마다 어떤 사진이 겹치는지 미리 구한다. 메모리 예산과 스케줄이 이 겹침 수를 쓴다.
     tiles_x = math.ceil(lay.w / TILE)
     tiles_y = math.ceil(lay.h / TILE)
+    tile_plan: list[tuple] = []          # (타일 기하, {사진: 상자}, 겹치는 사진 목록)
     for ty in range(tiles_y):
+        tick("plan", 0.05, f"타일 계획 {ty + 1}/{tiles_y}")
         for tx in range(tiles_x):
-            tiles.append((tx, ty))
-    total_tiles = len(tiles)
+            tx0 = lay.x0 + tx * TILE
+            ty0 = lay.y0 + ty * TILE
+            tw = min(TILE, lay.x0 + lay.w - tx0)
+            th = min(TILE, lay.y0 + lay.h - ty0)
+            if tw <= 0 or th <= 0:
+                continue
+            # 블렌딩이 번지는 만큼 넓게 렌더하고 가운데만 취한다
+            ex0, ey0 = tx0 - TILE_MARGIN, ty0 - TILE_MARGIN
+            ew, eh = tw + 2 * TILE_MARGIN, th + 2 * TILE_MARGIN
+            boxes = {}
+            for i in ids:
+                g = grids.get(i)
+                b = _grid_box(g, lay, cell, (ex0, ey0, ew, eh)) if g is not None else None
+                if b is not None:
+                    boxes[i] = b
+            tile_plan.append(((tx0, ty0, tw, th, ex0, ey0, ew, eh), boxes, list(boxes)))
+    total_tiles = len(tile_plan)
+
+    # 메모리 예산을 캐시, 디코딩 임시 사본, 동시에 도는 타일로 나눈다.
+    # 예전에는 캐시만 따로 재서 겹침이 큰 타일(극지방)이 몰리면 합이 예산을 넘어 엔진이 꺼졌다.
+    budget_mb = sysmem.render_budget_mb()
+    used = list(grids)
+
+    def src_mb(i: int) -> float:
+        sc = src_scales.get(i, 1.0)
+        sc = sc if sc < 0.9 else 1.0
+        return project.images[i].width * project.images[i].height * 3 * sc * sc / 1e6
+
+    def needs_correction(i: int) -> bool:
+        vig, expo, flare = project.photometric_for(i)
+        return bool(vig.active) or abs(expo - 1.0) >= 1e-3 or flare > 1e-5
+
+    max_src_mb = max((src_mb(i) for i in used), default=1.0)
+    decode_mb = max_src_mb * (DECODE_PEAK_CORRECTED if any(needs_correction(i) for i in used)
+                              else DECODE_PEAK_PLAIN)
+    cache_mb = (_env_int("MERIDIAN_CACHE_MB")
+                or max(2 * max_src_mb, min(CACHE_SHARE * budget_mb, CACHE_MAX_MB)))
+
+    def tile_mb(n_members: int) -> float:
+        return TILE_BASE_MB + n_members * TILE_PER_IMAGE_MB
+
+    pool_mb = max(tile_mb(1), budget_mb - RESERVE_MB - DECODE_SHARE * budget_mb - cache_mb)
+    decode_slots = max(1, min(max_workers, int(DECODE_SHARE * budget_mb // max(1.0, decode_mb))))
+    gate = sysmem.MemoryGate(pool_mb)
+    decode_sem = threading.Semaphore(decode_slots)
+    overlaps = [len(m) for _, _, m in tile_plan if m]
+    print(f"[render] {lay.w}x{lay.h} 타일 {total_tiles} "
+          f"겹침 평균 {(sum(overlaps) / len(overlaps) if overlaps else 0):.1f}/최대 {max(overlaps, default=0)} "
+          f"예산 {budget_mb}MB 캐시 {cache_mb:.0f}MB 타일풀 {pool_mb:.0f}MB "
+          f"디코딩동시 {decode_slots} 워커 {max_workers}", flush=True)
 
     # 이웃한 타일은 대체로 같은 원본들을 쓴다. 한 장만 붙들고 있으면 타일이
     # 바뀔 때마다 디코딩을 처음부터 다시 해서 전체 시간이 몇 배가 된다.
+    # 장 수가 아니라 실제 바이트로 제한한다 (사진마다 줄인 정도가 다르다).
     cache: "OrderedDict[int, np.ndarray]" = OrderedDict()
-    cache_limit = max(workers + 1,
-                      int(_cache_budget_mb() // max(1, _mb_per_image(project))))
+    cache_limit_bytes = int(cache_mb * 1e6)
+    cache_size = [0]
     cache_lock = threading.Lock()
     decode_locks: dict[int, threading.Lock] = {}
     counter = itertools.count(1)
@@ -663,46 +821,29 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
                     return hit
             src = project.images[i]
             vig, expo, flare = project.photometric_for(i)
-            arr = read_image(src.path)
-            sc = src_scales.get(i, 1.0)
-            if sc < 0.9:
-                arr = cv2.resize(arr, (max(16, round(arr.shape[1] * sc)),
-                                       max(16, round(arr.shape[0] * sc))),
-                                 interpolation=cv2.INTER_AREA)
-            # 비네팅은 여기서 한 번만 걷어내고 타일마다 재사용한다. warp_image 는
-            # src_size 로 원본 크기를 받으므로 줄여 놔도 좌표는 그대로 맞는다.
-            arr = photometric.apply(arr, vig, (src.width, src.height), expo, flare)
+            # 디코딩은 원본 대비 몇 배의 임시 사본을 만든다. 동시에 몇 장까지 허용할지 예산이 정한다.
+            with decode_sem:
+                arr = read_image(src.path)
+                sc = src_scales.get(i, 1.0)
+                if sc < 0.9:
+                    arr = cv2.resize(arr, (max(16, round(arr.shape[1] * sc)),
+                                           max(16, round(arr.shape[0] * sc))),
+                                     interpolation=cv2.INTER_AREA)
+                # 비네팅은 여기서 한 번만 걷어내고 타일마다 재사용한다. warp_image 는
+                # src_size 로 원본 크기를 받으므로 줄여 놔도 좌표는 그대로 맞는다.
+                arr = photometric.apply(arr, vig, (src.width, src.height), expo, flare)
             with cache_lock:
                 cache[i] = arr
                 cache.move_to_end(i)
-                # 밀려난 배열도 쓰고 있는 스레드가 참조를 쥐고 있으니 안전하다
-                while len(cache) > cache_limit:
-                    cache.popitem(last=False)
+                cache_size[0] += arr.nbytes
+                # 밀려난 배열도 쓰고 있는 스레드가 참조를 쥐고 있으니 안전하다. 한 장은 남긴다.
+                while cache_size[0] > cache_limit_bytes and len(cache) > 1:
+                    _, old = cache.popitem(last=False)
+                    cache_size[0] -= old.nbytes
             return arr
 
-    def do_tile(pos: tuple[int, int]) -> None:
-        if stop.is_set():                 # 취소됐으면 남은 타일은 그냥 흘려보낸다
-            return
-        tx, ty = pos
-        tx0 = lay.x0 + tx * TILE
-        ty0 = lay.y0 + ty * TILE
-        tw = min(TILE, lay.x0 + lay.w - tx0)
-        th = min(TILE, lay.y0 + lay.h - ty0)
-        if tw <= 0 or th <= 0:
-            return
-        # 블렌딩이 번지는 만큼 넓게 렌더하고 가운데만 취한다
-        ex0, ey0 = tx0 - TILE_MARGIN, ty0 - TILE_MARGIN
-        ew, eh = tw + 2 * TILE_MARGIN, th + 2 * TILE_MARGIN
-
-        boxes = {i: _grid_box(grids[i], lay, cell, (ex0, ey0, ew, eh))
-                 for i in ids if i in grids}
-        members = [i for i in ids if boxes.get(i) is not None]
-        n = next(counter)
-        tick("render", n / total_tiles,
-             f"타일 {n}/{total_tiles} — 이미지 {len(members)}장")
-        if not members:
-            return
-
+    def render_tile(geom: tuple, boxes: dict, members: list[int]) -> None:
+        tx0, ty0, tw, th, ex0, ey0, ew, eh = geom
         patches: list[Patch] = []
         orig_masks: list[np.ndarray] = []
         guide_scores: list[np.ndarray] = []
@@ -788,15 +929,44 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
         canvas[dy:dy + th, dx:dx + tw][sel] = crop[sel]
         covered[dy:dy + th, dx:dx + tw][sel] = 255
 
+    def do_tile(idx: int) -> None:
+        if stop.is_set():                 # 취소됐으면 남은 타일은 그냥 흘려보낸다
+            return
+        geom, boxes, members = tile_plan[idx]
+        n = next(counter)
+        tick("render", n / total_tiles,
+             f"타일 {n}/{total_tiles} — 이미지 {len(members)}장")
+        if not members:
+            return
+        # 겹치는 사진이 많은 타일일수록 메모리를 더 쓴다. 합이 풀을 넘으면 앞선 타일이 끝나길 기다린다.
+        granted = gate.acquire(tile_mb(len(members)), stop)
+        if granted is None:
+            return
+        try:
+            render_tile(geom, boxes, members)
+        finally:
+            gate.release(granted)
+
+    # 2) 캔버스를 디스크에 잡는다 — 기가픽셀도 메모리를 넘기지 않는다.
+    # 정리하는 try/finally 안에서 잡는다. 계획 단계(tick)에서 취소되면 파일이 남아
+    # 윈도우(NTFS)에서는 크기만큼 디스크를 차지한 채 버려진다. 두 번째 할당이
+    # 디스크 부족으로 실패해도 첫 파일이 새지 않는다. render_tile 은 이 아래에서 실행된다.
+    canvas_path = Path(cache_dir) / f"canvas_{uuid.uuid4().hex[:12]}.dat"
+    canvas = covered = None
     prev_cv_threads = cv2.getNumThreads()
     try:
+        canvas = np.memmap(canvas_path, dtype=np.uint8, mode="w+", shape=(lay.h, lay.w, 3))
+        covered = np.memmap(canvas_path.with_suffix(".mask"), dtype=np.uint8,
+                            mode="w+", shape=(lay.h, lay.w))
         try:
-            if workers > 1:
+            if max_workers > 1:
                 # 타일마다 스레드를 쓰는 동안 OpenCV 가 또 코어를 나눠 가지면
                 # 서로 밀어내기만 한다. 바깥 병렬이 더 크게 이긴다.
                 cv2.setNumThreads(1)
-                with ThreadPoolExecutor(max_workers=workers) as ex:
-                    futures = [ex.submit(do_tile, t) for t in tiles]
+                with ThreadPoolExecutor(max_workers=max_workers) as ex:
+                    # 윈도우는 워커 스레드의 기본 스택이 1MB 라 원본 해상도 이음선 재탐색이 모자란다
+                    with sysmem.heavy_stack():
+                        futures = [ex.submit(do_tile, k) for k in range(len(tile_plan))]
                     try:
                         for fut in futures:
                             fut.result()      # 예외(취소 포함)를 여기서 받는다
@@ -807,8 +977,8 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
                             f.cancel()
                         raise
             else:
-                for t in tiles:
-                    do_tile(t)
+                for k in range(len(tile_plan)):
+                    do_tile(k)
         finally:
             cv2.setNumThreads(prev_cv_threads)
             cache.clear()
@@ -819,22 +989,26 @@ def render_final(project: Project, out_path: Path, cache_dir: Path,
         # 미리보기와 같은 규칙으로 빈 곳을 채운다 (위 extend_uncovered 설명 참고)
         if s.fill_gaps:
             tick("save", 0.95, "빈 곳 채우는 중…")
-            extend_uncovered(canvas, covered)
+            extend_uncovered(canvas, covered,
+                             progress=lambda f: tick("save", 0.95 + 0.02 * f, "빈 곳 채우는 중…"))
             canvas.flush()
 
         tick("save", 0.97, "파일로 쓰는 중…")
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        _write_image(np.asarray(canvas), np.asarray(covered), out_path, s, lay)
+        wrote = _write_image(np.asarray(canvas), np.asarray(covered), out_path, s, lay,
+                             progress=lambda f: tick("save", 0.97 + 0.03 * f, "파일로 쓰는 중…"))
     finally:
         # 기가픽셀 캔버스는 디스크에 수십 GB 다. 취소로 빠져나가도 지워야 한다.
-        del canvas, covered
+        canvas = covered = None
         _remove_scratch(canvas_path)
         _remove_scratch(canvas_path.with_suffix(".mask"))
 
+    print(f"[render] 완료 {time.time() - t0:.0f}초", flush=True)
     return RenderReport(width=lay.w, height=lay.h, images_used=len(ids),
                         seconds=time.time() - t0, path=str(out_path),
-                        exposure_ev=evs, tiles=total_tiles)
+                        exposure_ev=evs, tiles=total_tiles,
+                        bigtiff=bool(wrote.get("bigtiff")), workers=max_workers)
 
 
 def _coverage_grid(params: ImageParams, lens: Lens, lay: PanoLayout,
@@ -995,23 +1169,81 @@ def _apply_guide_mask(mask: np.ndarray, corner: tuple[int, int],
     return ((up > 110) & (mask > 0)).astype(np.uint8) * 255
 
 
-def _write_image(canvas: np.ndarray, covered: np.ndarray, path: Path,
-                 s: RenderSettings, layout: PanoLayout | None = None) -> None:
-    ext = path.suffix.lower().lstrip(".") or s.format
-    if ext in ("tif", "tiff"):
-        params = [cv2.IMWRITE_TIFF_COMPRESSION, 5]         # LZW
-        ok = imwrite(path, canvas, params)
-    elif ext == "png":
-        # 덮이지 않은 곳은 투명하게 — 크롭 전 상태를 보존한다
-        bgra = np.dstack([canvas, covered])
-        ok = imwrite(path, bgra, [cv2.IMWRITE_PNG_COMPRESSION, 6])
-    else:
-        ok = imwrite(path, canvas,
-                     [cv2.IMWRITE_JPEG_QUALITY, int(np.clip(s.quality, 1, 100))])
-    if not ok:
-        raise OSError(f"저장하지 못했습니다: {path}")
+def sweep_output_tmp(path: Path) -> int:
+    """엔진이 죽거나 앱이 끝나 결과 폴더에 남은 임시 파일을 지운다. 지운 개수를 돌려준다.
 
-    # 파노라마 뷰어(FSPviewer 등)가 구(球) 위 어디를 덮은 사진인지 알 수 있게
-    # GPano 태그를 심는다. 실패해도 사진 자체는 멀쩡하니 막지 않는다.
-    if s.gpano:
-        xmp.embed(path, layout, canvas.shape[1], canvas.shape[0])
+    path 는 내보내려던 결과 파일의 경로다. 실패·취소는 _write_image 가 스스로 지우지만, 프로세스가
+    죽으면 그럴 틈이 없다. 수 GB 가 될 수 있고, 윈도우는 점으로 시작해도 숨기지 않는다.
+    이름 규칙이 정확히 맞는 것만 지운다 (_write_image 의 tmp 이름과 맞춰 둘 것).
+    JPEG 에 GPano 를 끼울 때 xmp.embed_jpeg 가 결과 크기만 한 사본을 `.{tmp 이름}.{hex8}.xmp`
+    로 따로 만든다(앞 점이 두 개). 그 사본은 꼬리가 있을 때만 맞는다.
+    """
+    path = Path(path)
+    suffix = re.escape(path.suffix) if path.suffix else r"\.[A-Za-z0-9]+"
+    core = rf"{re.escape(path.stem)}\.meridian-[0-9a-f]{{8}}{suffix}"
+    pat = re.compile(rf"^(?:\.{core}|\.\.{core}\.[0-9a-f]{{8}}\.xmp)$")
+    n = 0
+    try:
+        for f in path.parent.iterdir():
+            if pat.match(f.name):
+                try:
+                    f.unlink()
+                    n += 1
+                except OSError:
+                    pass
+    except OSError:
+        return n
+    if n:
+        print(f"[meridian] 끊긴 내보내기가 남긴 임시 파일 {n}개를 지웠습니다: {path.parent}", flush=True)
+    return n
+
+
+def _write_image(canvas: np.ndarray, covered: np.ndarray, path: Path,
+                 s: RenderSettings, layout: PanoLayout | None = None,
+                 progress=None) -> dict:
+    """캔버스를 파일로 쓴다. 같은 폴더의 임시 파일에 쓴 뒤 바꿔 넣으므로, 실패하거나 취소돼도
+    기존 결과 파일은 그대로고 반쪽짜리 파일도 남지 않는다. 반환: {'bigtiff': bool}."""
+    path = Path(path)
+    ext = path.suffix.lower().lstrip(".") or s.format
+    ext = {"jpeg": "jpg", "tiff": "tif"}.get(ext, ext)
+    # 같은 확장자로 쓴다 — OpenCV 가 확장자를 보고 인코더를 고른다
+    tmp = path.with_name(f".{path.stem}.meridian-{uuid.uuid4().hex[:8]}{path.suffix or '.' + ext}")
+    h, w = canvas.shape[:2]
+    info = {"bigtiff": False}
+    try:
+        if ext == "tif":
+            if w * h * 3 <= TIFF_OPENCV_MAX_RAW:
+                ok = imwrite(tmp, canvas, [cv2.IMWRITE_TIFF_COMPRESSION, 5])     # LZW
+            else:
+                # 클래식 TIFF 는 4GiB 에서 멈춘다. 클수록 BigTIFF 로 쓴다.
+                info["bigtiff"] = encode.write_tiff(tmp, canvas, progress=progress)
+                ok = True
+        elif ext == "png":
+            # 덮이지 않은 곳은 투명하게 — 크롭 전 상태를 보존한다. 알파를 붙인 사본을 만들지 않고 줄 묶음으로 쓴다.
+            packet = xmp.packet_for(layout, w, h) if s.gpano else None
+            encode.write_png(tmp, canvas, covered, xmp_packet=packet, progress=progress)
+            ok = True
+        else:
+            ok = imwrite(tmp, canvas,
+                         [cv2.IMWRITE_JPEG_QUALITY, int(np.clip(s.quality, 1, 100))])
+            # 파노라마 뷰어(FSPviewer 등)가 구(球) 위 어디를 덮은 사진인지 알 수 있게
+            # GPano 태그를 심는다. 실패해도 사진 자체는 멀쩡하니 막지 않는다.
+            if ok and s.gpano:
+                xmp.embed(tmp, layout, w, h)
+        if not ok:
+            raise ExportError(f"파일을 저장하지 못했습니다: {path}\n"
+                              "자세한 내용은 엔진 기록(engine.log)에 있습니다.", "write_failed")
+        os.replace(tmp, path)
+    except BaseException as e:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if isinstance(e, OSError) and not isinstance(e, ExportError):
+            if e.errno == errno.ENOSPC:
+                raise ExportError(f"디스크 공간이 부족해 파일을 저장하지 못했습니다: {path}",
+                                  "disk_space") from e
+            raise ExportError(f"파일을 저장하지 못했습니다: {path}\n{e.strerror or e}",
+                              "write_failed") from e
+        raise
+    return info

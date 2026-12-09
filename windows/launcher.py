@@ -90,7 +90,15 @@ def ensure_std_streams() -> None:
     log_dir = Path(base) / "Meridian"
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
-        stream = open(log_dir / "engine.log", "a", encoding="utf-8", buffering=1)
+        log_path = log_dir / "engine.log"
+        # 로그가 끝없이 자라지 않게 5MB 가 넘으면 한 세대만 남기고 넘긴다 (실패해도 그냥 이어 쓴다)
+        try:
+            if log_path.stat().st_size > 5_000_000:
+                os.replace(log_path, log_dir / "engine.1.log")
+        except OSError:
+            pass
+        stream = open(log_path, "a", encoding="utf-8", buffering=1)
+        stream.write(f"\n=== 엔진 시작 {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
     except OSError:
         stream = open(os.devnull, "w", encoding="utf-8")
     if sys.stdout is None:

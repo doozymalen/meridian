@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import faulthandler
 import json
 import math
 import os
@@ -39,6 +40,14 @@ from .warp import clamp_fov, compute_layout
 
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform == "win32"
+
+# 네이티브 크래시(세그폴트 등)는 파이썬 예외로 잡히지 않는다. 최소한 어느 줄에서 죽었는지는
+# 로그에 남게 한다. stderr 가 없으면(콘솔 없는 창 모드) 켤 곳이 없다.
+if sys.stderr is not None and not faulthandler.is_enabled():
+    try:
+        faulthandler.enable(all_threads=True)
+    except (RuntimeError, ValueError, OSError):
+        pass
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -78,13 +87,84 @@ def _sweep_previews(cache_dir: Path, keep: int = 5) -> None:
             pass
 
 
+def _pid_alive(pid: int) -> bool:
+    """그 pid 의 프로세스가 아직 살아 있는지만 확인한다.
+
+    윈도우에서 os.kill(pid, 0) 을 쓰면 안 된다. 그쪽 구현은 신호를 보내는
+    대신 TerminateProcess 를 불러서, 확인하려던 프로세스를 정말로 죽여 버린다.
+    """
+    if IS_WIN:
+        import ctypes
+        from ctypes import wintypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetExitCodeProcess.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD()
+            ok = k32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return bool(ok) and code.value == STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)                     # POSIX: 신호 0 은 존재 확인만 한다
+        return True
+    except OSError:
+        return False
+
+
+def _drop_recovery() -> None:
+    for name in ("recovery.meridian", "recovery.json"):
+        try:
+            (CACHE / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _startup_recovery_cleanup() -> None:
+    """엔진을 새로 켤 때 지난 내보내기가 남긴 것을 치운다.
+
+    복구 스냅숏은 '방금 죽은 엔진' 의 것일 때만 쓸모가 있다. 앱을 끄거나 강제 종료하면
+    스냅숏이 남는데(렌더 스레드는 daemon 이라 finally 가 안 돈다), 다음 세션에서 엔진이 죽었을 때
+    그것을 되살리면 엉뚱한 프로젝트가 열린다. 그래서 앱이 MERIDIAN_RECOVER=1 로 '죽은 엔진을
+    되살리는 재시작' 이라고 알려 준 경우가 아니면 버린다.
+    """
+    try:
+        meta = json.loads((CACHE / "recovery.json").read_text(encoding="utf-8"))
+    except Exception:
+        meta = {}
+    pid = meta.get("pid")
+    if isinstance(pid, int) and pid != os.getpid() and _pid_alive(pid):
+        return                              # 다른 엔진이 지금 내보내는 중이다. 건드리면 그쪽이 깨진다
+    out = meta.get("out")
+    if isinstance(out, str) and out:
+        render.sweep_output_tmp(Path(out))
+    if os.environ.get("MERIDIAN_RECOVER") != "1":
+        _drop_recovery()
+
+
 DATA = _data_root()
 CACHE = DATA / "cache"
 PROJECTS = DATA / "projects"
 CACHE.mkdir(parents=True, exist_ok=True)
 PROJECTS.mkdir(parents=True, exist_ok=True)
 render.sweep_scratch(CACHE)
+_startup_recovery_cleanup()
 _sweep_previews(CACHE, keep=0)
+try:
+    print(f"[meridian] 엔진 시작 pid={os.getpid()} 데이터={DATA} "
+          f"메모리 전체 {sysmem.total_mb()}MB 가용 {sysmem.available_mb()}MB", flush=True)
+except (OSError, ValueError):
+    pass
 
 app = FastAPI(title="Meridian")
 
@@ -161,8 +241,13 @@ def run_job(fn, label: str, cancellable: bool = False) -> str:
             traceback.print_exc()
             with JOBS_LOCK:
                 if jid in JOBS:
-                    JOBS[jid].update(done=True, error=f"{type(e).__name__}: {e}", stage="error",
-                                     message="실패", finished=time.time())
+                    if isinstance(e, render.ExportError):
+                        # 사용자에게 그대로 보일 문장이다. 형식 이름을 앞에 붙이지 않고 종류를 따로 준다.
+                        JOBS[jid].update(done=True, error=str(e), error_kind=e.kind, stage="error",
+                                         message="실패", finished=time.time())
+                    else:
+                        JOBS[jid].update(done=True, error=f"{type(e).__name__}: {e}", stage="error",
+                                         message="실패", finished=time.time())
 
     sysmem.start_heavy_thread(worker)
     return jid
@@ -258,6 +343,32 @@ def open_project(req: SavePath):
         P().refresh_exif()
     live.invalidate()
     return project_payload()
+
+
+@app.post("/api/project/recover")
+def recover_project():
+    """내보내기 도중 엔진이 죽었다면, 직전에 남겨 둔 스냅숏으로 작업 상태를 되살린다."""
+    snap, meta = CACHE / "recovery.meridian", CACHE / "recovery.json"
+    if not snap.exists():
+        return {"recovered": False}
+    try:
+        loaded = Project.load(snap)
+        try:
+            path = json.loads(meta.read_text(encoding="utf-8")).get("path")
+        except Exception:
+            path = None
+    except Exception:
+        _drop_recovery()
+        return {"recovered": False}
+    with LOCK:
+        STATE["project"] = loaded
+        STATE["path"] = path
+        P().refresh_exif()
+    live.invalidate()
+    _drop_recovery()
+    d = project_payload()
+    d["recovered"] = True
+    return d
 
 
 @app.post("/api/images/refresh-exif")
@@ -1112,14 +1223,22 @@ def layout_info():
     보여 주자고 렌더를 다시 돌릴 이유가 없다.
     """
     p = P()
+    limits = {"jpeg_max_side": render.JPEG_MAX_SIDE}
     if not p.active_ids or not p.params:
-        return {"full_size": [0, 0], "native_size": [0, 0], "megapixels": 0.0}
+        return {"full_size": [0, 0], "native_size": [0, 0], "megapixels": 0.0,
+                "limits": limits, "export_issues": []}
     full = render._layout_for(p)
     native = compute_layout(p.aligned_params(), p.lenses, p.sizes(),
                             p.settings.projection, center=full.center,
                             fov=(p.settings.hfov, p.settings.vfov))
+    # 출력 경로를 모르니 디스크는 캐시 볼륨의 임시 캔버스만 본다. 실패해도 크기 표시는 막지 않는다.
+    try:
+        issues = render.export_issues(p, CACHE, lay=full)
+    except Exception:
+        issues = []
     return {"full_size": [full.w, full.h], "native_size": [native.w, native.h],
-            "megapixels": round(full.w * full.h / 1e6, 1)}
+            "megapixels": round(full.w * full.h / 1e6, 1),
+            "limits": limits, "export_issues": issues}
 
 
 class PreviewReq(BaseModel):
@@ -1213,9 +1332,24 @@ def do_render(req: RenderReq):
         base = (Path(STATE["path"]).stem if STATE["path"] else p.name) or "panorama"
         out = str(Path.home() / "Desktop" / f"{base}.{p.settings.format}")
 
+    # 엔진이 강제로 죽으면 열려 있던 작업 상태가 사라진다. 시작 전에 스냅숏을 남겨 두고, 끝나면
+    # (성공·실패·취소 모두) 지운다. 죽었을 때만 남고, 앱이 /api/project/recover 로 되살린다.
+    try:
+        p.save(CACHE / "recovery.meridian")
+        # out 은 엔진이 죽었을 때 남는 임시 파일을 다음 시작에 찾아 지우려는 것, pid 는 그 엔진이
+        # 아직 살아 있는지 가리려는 것이다
+        (CACHE / "recovery.json").write_text(
+            json.dumps({"path": STATE["path"], "out": out, "pid": os.getpid()},
+                       ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass                          # 부가 기능이다. 내보내기를 막지 않는다
+
     def work(progress):
-        rep = render.render_final(p, Path(out), CACHE, progress)
-        return asdict(rep)
+        try:
+            rep = render.render_final(p, Path(out), CACHE, progress)
+            return asdict(rep)
+        finally:
+            _drop_recovery()
     return {"job": run_job(work, "최종 렌더링 중", cancellable=True), "path": out}
 
 
@@ -1257,44 +1391,10 @@ def _watch_parent():
         return
     parent = int(raw)
 
-    def alive() -> bool:
-        """부모가 아직 살아 있는지만 확인한다.
-
-        윈도우에서 os.kill(pid, 0) 을 쓰면 안 된다. 그쪽 구현은 신호를 보내는
-        대신 TerminateProcess 를 불러서, 확인하려던 부모를 정말로 죽여 버린다.
-        """
-        if IS_WIN:
-            import ctypes
-            from ctypes import wintypes
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            STILL_ACTIVE = 259
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            k32.OpenProcess.restype = wintypes.HANDLE
-            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-            k32.GetExitCodeProcess.restype = wintypes.BOOL
-            k32.CloseHandle.argtypes = [wintypes.HANDLE]
-            k32.CloseHandle.restype = wintypes.BOOL
-
-            handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, parent)
-            if not handle:
-                return False
-            try:
-                code = wintypes.DWORD()
-                ok = k32.GetExitCodeProcess(handle, ctypes.byref(code))
-                return bool(ok) and code.value == STILL_ACTIVE
-            finally:
-                k32.CloseHandle(handle)
-        try:
-            os.kill(parent, 0)              # POSIX: 신호 0 은 존재 확인만 한다
-            return True
-        except OSError:
-            return False
-
     def watch():
         while True:
             time.sleep(2.0)
-            if not alive():
+            if not _pid_alive(parent):
                 os._exit(0)
 
     threading.Thread(target=watch, daemon=True).start()

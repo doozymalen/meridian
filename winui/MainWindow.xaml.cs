@@ -1048,6 +1048,22 @@ public sealed partial class MainWindow : Window
         try
         {
             if (!Optimized) { await ReportAsync("먼저 자동 정렬을 해주세요"); return; }
+
+            // 저장 창을 열기 전에 지금 크기·형식으로 쓸 수 있는지 엔진에 먼저 묻는다.
+            // 수 분을 렌더한 뒤에야 저장이 막히는 일을 없애려는 것이다. 형식을 바꾸면 한 번 더 본다.
+            for (int pass = 0; pass < 2; pass++)
+            {
+                var layout = await _engine.GetAsync("/api/layout");
+                var issue = (layout?["export_issues"] as JsonArray)?.FirstOrDefault();
+                if (issue is null) break;
+                string kind = issue["kind"]?.GetValue<string>() ?? "";
+                string message = issue["message"]?.GetValue<string>() ?? "";
+                if (kind != "jpeg_limit") { await ReportAsync(message); return; }
+                if (!await AskSwitchToTiffAsync(message)) return;
+                await _engine.PatchAsync("/api/settings", new { format = "tif" });
+                await RefreshAsync();
+            }
+
             string fmt = SettingStr("format", "jpg");
             var picker = new FileSavePicker { SuggestedFileName = "panorama" };
             picker.FileTypeChoices.Add(fmt.ToUpperInvariant(), new List<string> { "." + fmt });
@@ -1060,6 +1076,47 @@ public sealed partial class MainWindow : Window
                 await _engine.PostAsync("/api/reveal", new { path = p });
         }
         catch (Engine.JobCancelledException) { SetStatus("내보내기를 취소했습니다"); }
+        catch (Engine.EngineCrashedException ex)
+        {
+            await ReportAsync(ex.Message);
+            await RecoverAfterCrashAsync();
+        }
+        catch (Exception ex) { await ReportAsync(ex.Message); }
+    }
+
+    /// <summary>JPEG 한 변 한계를 넘는 크기일 때 TIFF 로 바꿀지 묻는다. 바꾸겠다면 true.</summary>
+    private async Task<bool> AskSwitchToTiffAsync(string message)
+    {
+        if (_closing || Root.XamlRoot is null || _dialogOpen) return false;
+        _dialogOpen = true;
+        try
+        {
+            var dlg = new ContentDialog
+            {
+                XamlRoot = Root.XamlRoot,
+                Title = "JPEG로는 저장할 수 없는 크기입니다",
+                Content = message,
+                PrimaryButtonText = "TIFF로 바꾸기",
+                CloseButtonText = "취소",
+                DefaultButton = ContentDialogButton.Primary,
+            };
+            return await dlg.ShowAsync() == ContentDialogResult.Primary;
+        }
+        finally { _dialogOpen = false; }
+    }
+
+    /// <summary>엔진이 죽은 뒤 다시 띄우고, 내보내기 직전에 남겨 둔 작업 상태를 되살린다.</summary>
+    private async Task RecoverAfterCrashAsync()
+    {
+        try
+        {
+            SetStatus("엔진을 다시 켜는 중…");
+            await _engine.RestartAsync();
+            // 복구 스냅숏이 없으면 {"recovered": false} 라 그냥 지나간다
+            try { await _engine.PostAsync("/api/project/recover"); } catch { }
+            await RefreshAsync();
+            SetStatus("");
+        }
         catch (Exception ex) { await ReportAsync(ex.Message); }
     }
 }

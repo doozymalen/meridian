@@ -28,6 +28,45 @@ public sealed class Engine : IDisposable
     public int Port { get; private set; }
     public string Base => $"http://127.0.0.1:{Port}";
 
+    /// <summary>엔진 로그 위치. 엔진(launcher.py)이 여기에 쓴다.</summary>
+    public static string LogPath => Path.Combine(
+        Environment.GetEnvironmentVariable("LOCALAPPDATA")
+            ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        "Meridian", "engine.log");
+
+    /// <summary>작업 도중 엔진 프로세스가 죽었다. 메시지에 추정 원인과 로그 위치가 들어 있다.</summary>
+    public sealed class EngineCrashedException : Exception
+    {
+        public EngineCrashedException(string message) : base(message) { }
+    }
+
+    /// <summary>엔진이 스스로 죽었다면 그 이유를 사람이 읽을 말로 돌려준다. 멀쩡하거나 우리가 끈 것이면 null.</summary>
+    public string? CrashDescription()
+    {
+        var p = _proc;
+        if (p is null) return null;
+        int code;
+        try
+        {
+            if (!p.HasExited) return null;
+            code = p.ExitCode;
+        }
+        catch { return null; }
+        string why;
+        if (code == unchecked((int)0xC0000005)) why = "메모리 접근 오류";
+        else if (code == unchecked((int)0xC00000FD)) why = "스택이 넘쳤습니다";
+        else if (code == unchecked((int)0xC0000017) || code == unchecked((int)0xC000012D)) why = "메모리가 부족했습니다";
+        else why = $"코드 {code}";
+        return "엔진이 예기치 않게 종료됐습니다: " + why + "\n기록: " + LogPath;
+    }
+
+    /// <summary>죽은 엔진을 정리하고 새로 띄운다. 내보내다 죽은 엔진을 되살리는 재시작이다.</summary>
+    public async Task RestartAsync()
+    {
+        CleanupProcess();
+        await StartAsync(recover: true);
+    }
+
     /// <summary>비어 있는 포트를 커널에게 하나 받아 그대로 쓴다.</summary>
     private static int FreePort()
     {
@@ -48,7 +87,11 @@ public sealed class Engine : IDisposable
         return dev;
     }
 
-    public async Task StartAsync()
+    /// <param name="recover">
+    /// 내보내다 죽은 엔진을 되살리는 재시작일 때만 true. 아니면 엔진은 지난 세션이 남긴
+    /// 복구 스냅숏을 버리고 시작한다 (엉뚱한 프로젝트가 되살아나는 것을 막는다).
+    /// </param>
+    public async Task StartAsync(bool recover = false)
     {
         Port = FreePort();
         string exe = EngineExe();
@@ -64,6 +107,9 @@ public sealed class Engine : IDisposable
         psi.Environment["MERIDIAN_ENGINE_ONLY"] = "1";
         psi.Environment["MERIDIAN_PORT"] = Port.ToString();
         psi.Environment["MERIDIAN_PARENT_PID"] = Environment.ProcessId.ToString();
+        // 셸에서 물려받은 값이 새 세션의 스냅숏을 살리지 못하게 매번 정한다
+        psi.Environment.Remove("MERIDIAN_RECOVER");
+        if (recover) psi.Environment["MERIDIAN_RECOVER"] = "1";
         _proc = Process.Start(psi) ?? throw new Exception("엔진 프로세스를 시작할 수 없습니다");
 
         // 엔진이 대답하기 시작할 때까지 기다린다. 첫 실행은 풀어 놓는 데 시간이 걸린다.
@@ -156,7 +202,7 @@ public sealed class Engine : IDisposable
                                           Action<string>? onStart = null,
                                           CancellationToken ct = default)
     {
-        var started = await PostAsync(path, body);
+        var started = await GuardAsync(() => PostAsync(path, body), ct);
         if (started?["cancelled"]?.GetValue<bool>() == true) return null;
         string? jid = started?["job"]?.GetValue<string>();
         if (jid is null) return started;
@@ -165,7 +211,7 @@ public sealed class Engine : IDisposable
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            var j = await GetAsync($"/api/job/{jid}");
+            var j = await GuardAsync(() => GetAsync($"/api/job/{jid}"), ct);
             double frac = j?["frac"]?.GetValue<double>() ?? 0;
             string msg = j?["message"]?.GetValue<string>() ?? "";
             onProgress?.Invoke(frac, msg);
@@ -177,6 +223,26 @@ public sealed class Engine : IDisposable
                 return j["result"];
             }
             await Task.Delay(140, ct);
+        }
+    }
+
+    /// <summary>
+    /// 연결이 끊긴 오류는 엔진이 죽어서일 수 있다. 종료 정보가 잡히면 이유를 담은 오류로 바꿔 던진다.
+    /// 사용자가 취소한 것(ct)은 건드리지 않는다.
+    /// </summary>
+    private async Task<T> GuardAsync<T>(Func<Task<T>> call, CancellationToken ct)
+    {
+        try
+        {
+            return await call();
+        }
+        catch (Exception ex) when (ex is HttpRequestException
+                                   || (ex is TaskCanceledException && !ct.IsCancellationRequested))
+        {
+            await Task.Delay(300);        // 프로세스 종료 정보가 반영될 틈을 준다
+            string? crash = CrashDescription();
+            if (crash is not null) throw new EngineCrashedException(crash);
+            throw;
         }
     }
 

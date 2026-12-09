@@ -155,6 +155,8 @@ struct LayoutInfo {
     var fullSize: (Int, Int)
     var nativeSize: (Int, Int)
     var megapixels: Double
+    /// 이 크기·형식으로는 저장이 안 되는 이유들 (kind: jpeg_limit, disk_space). 없으면 빈 배열.
+    var exportIssues: [(kind: String, message: String)]
 
     init?(_ d: [String: Any]) {
         guard let full = d["full_size"] as? [Int], full.count > 1,
@@ -163,6 +165,10 @@ struct LayoutInfo {
         self.fullSize = (full[0], full[1])
         self.nativeSize = (native.first ?? full[0], native.count > 1 ? native[1] : full[1])
         self.megapixels = d["megapixels"] as? Double ?? 0
+        self.exportIssues = (d["export_issues"] as? [[String: Any]] ?? []).compactMap { e in
+            guard let k = e["kind"] as? String, let m = e["message"] as? String else { return nil }
+            return (kind: k, message: m)
+        }
     }
 }
 

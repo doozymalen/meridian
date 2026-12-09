@@ -19,6 +19,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     private var project = Project.empty
     private var previewResult: PreviewResult?
     private var jobBusy = false
+    private var restarting = false
     private var previewBusy = false
     private var previewTask: Task<Void, Never>?
 
@@ -474,10 +475,40 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
                 endSheet(); jobBusy = false
                 await refresh()
                 setStatus("내보내기를 취소했습니다")
+            } catch Engine.EngineError.crashed(let msg) {
+                endSheet(); jobBusy = false
+                // 되살릴 스냅숏은 내보내기가 남긴다. 다른 작업이 죽었을 땐 지난 세션 것일 수 있다
+                await restartEngine(recover: path == "/api/render")
+                // 알림은 재시작이 끝난 뒤에 띄운다. 먼저 띄우면 시트로 붙어 기다리지 않고,
+                // 곧바로 여는 재시작 시트가 그 뒤 대기열에 들어가 닫히지 않고 남을 수 있다
+                report(message: msg)
             } catch {
                 endSheet(); jobBusy = false
                 report(error)
             }
+        }
+    }
+
+    /// 엔진이 죽었을 때 다시 띄운다. `recover` 면 내보내기 직전에 남겨 둔 작업 상태도 되살린다.
+    private func restartEngine(recover: Bool) async {
+        // 미리보기와 작업이 동시에 죽음을 받으면 두 번 도는데, 두 번째 stop() 이 방금 뜬 엔진을 끈다
+        guard !restarting else { return }
+        restarting = true
+        defer { restarting = false }
+        engine.stop()
+        jobBusy = true
+        beginSheet(title: "엔진 다시 시작 중", message: "잠시만 기다려 주세요…")
+        do {
+            try await engine.start(recover: recover)
+            if recover {
+                // 복구 스냅숏이 없으면 {recovered: false} 라 그냥 지나간다
+                _ = try? await engine.postRaw("/api/project/recover")
+            }
+            endSheet(); jobBusy = false
+            await refresh()
+        } catch {
+            endSheet(); jobBusy = false
+            report(error)
         }
     }
 
@@ -550,12 +581,22 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             // 더 새로운 방향이 오고 있어서 스스로 끊은 것 — 알릴 일이 아니다
             if previewResult == nil { preview.apply(.needsAlign(count: project.images.count)) }
             else { preview.apply(.panorama) }
+        } catch Engine.EngineError.crashed(let msg) {
+            if previewResult == nil { preview.apply(.needsAlign(count: project.images.count)) }
+            else { preview.apply(.panorama) }
+            // 작업이 돌고 있거나 이미 다시 띄우는 중이면 재시작과 알림은 그쪽이 맡는다.
+            // 여기서 또 알리면 진행 시트 위에 같은 알림이 겹쳐 뜬다
+            if jobBusy || restarting { setStatus(msg); return }
+            await restartEngine(recover: false)
+            report(message: msg)   // 재시작 시트와 겹치지 않게 끝난 뒤에 알린다
         } catch {
             if previewResult == nil {
                 preview.apply(.needsAlign(count: project.images.count))
             } else {
                 preview.apply(.panorama)
             }
+            // 작업이나 재시작이 도는 중이면 그쪽이 결과를 알린다. 시트 위에 겹쳐 띄우지 않는다
+            if jobBusy || restarting { setStatus(error.localizedDescription); return }
             report(error)
         }
     }
@@ -757,6 +798,35 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
 
     private func export() {
         guard project.optimized else { return report(message: "먼저 자동 정렬을 해주세요") }
+        Task { await exportAfterPreflight() }
+    }
+
+    /// 저장 창을 열기 전에 서버에게 지금 크기·형식으로 쓸 수 있는지 먼저 묻는다.
+    /// 수 분을 렌더한 뒤에야 저장이 막히는 일을 없애려는 것이다.
+    private func exportAfterPreflight() async {
+        // 형식을 바꾸면 디스크 추정치도 달라지므로 한 번 더 확인한다
+        for _ in 0..<2 {
+            guard let info = LayoutInfo(await engine.raw("/api/layout")) else { break }
+            layoutInfo = info
+            guard let issue = info.exportIssues.first else { break }
+            guard issue.kind == "jpeg_limit" else { return report(message: issue.message) }
+            let a = NSAlert()
+            a.alertStyle = .warning
+            a.messageText = "JPEG로는 저장할 수 없는 크기입니다"
+            a.informativeText = issue.message
+            a.addButton(withTitle: "TIFF로 바꾸기")
+            a.addButton(withTitle: "취소")
+            guard a.runModal() == .alertFirstButtonReturn else { return }
+            do {
+                // 속성 패널에서 형식을 바꿀 때와 같은 경로다
+                let _: Settings = try await engine.patch("/api/settings", ["format": "tif"])
+                await refresh()
+            } catch { return report(error) }
+        }
+        presentExportPanel()
+    }
+
+    private func presentExportPanel() {
         let panel = NSSavePanel()
         panel.prompt = "내보내기"
         panel.nameFieldStringValue = "\(project.name).\(project.settings.format)"

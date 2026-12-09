@@ -168,15 +168,20 @@ def embed_jpeg(path, packet: bytes) -> bool:
 _PNG_XMP_PREFIX = b"XML:com.adobe.xmp\x00"
 
 
-def embed_png(path, packet: bytes) -> bool:
-    """PNG 는 iTXt 청크에 스트리밍·원자적으로 넣는다."""
-    path = Path(path)
+def png_itxt_chunk(packet: bytes) -> bytes:
+    """XMP 패킷을 담은 PNG iTXt 청크 한 개(길이·종류·본문·CRC)를 만든다."""
     body = (_PNG_XMP_PREFIX             # 키워드
             + b"\x00\x00"                 # 압축 안 함, 압축 방식 0
             + b"\x00\x00"                 # 언어 태그 없음, 번역된 키워드 없음
             + packet)
-    chunk = (struct.pack(">I", len(body)) + b"iTXt" + body
-             + struct.pack(">I", zlib.crc32(b"iTXt" + body) & 0xFFFFFFFF))
+    return (struct.pack(">I", len(body)) + b"iTXt" + body
+            + struct.pack(">I", zlib.crc32(b"iTXt" + body) & 0xFFFFFFFF))
+
+
+def embed_png(path, packet: bytes) -> bool:
+    """PNG 는 iTXt 청크에 스트리밍·원자적으로 넣는다."""
+    path = Path(path)
+    chunk = png_itxt_chunk(packet)
 
     with open(path, "rb") as src:
         sig_ihdr = src.read(33)
@@ -214,6 +219,12 @@ def embed_png(path, packet: bytes) -> bool:
             except OSError:
                 pass
             return False
+
+
+def packet_for(layout, width: int, height: int) -> bytes | None:
+    """레이아웃에서 바로 XMP 패킷을 만든다. 정방형도법이 아니면 None."""
+    fields = gpano_fields(layout, width, height)
+    return build_packet(fields) if fields else None
 
 
 def embed(path, layout, width: int, height: int) -> bool:
